@@ -91,6 +91,25 @@ function messageText(message) {
   return textOfContent(message?.content)
 }
 
+function estimateEventChars(event) {
+  if (!event || typeof event !== 'object') return 0
+  if (event.type === 'user/message') {
+    return messageText(event.data).length
+  }
+  if (event.type === 'assistant/message') {
+    return messageText(event.data?.message).length
+  }
+  if (event.type === 'tool/result' || event.type === 'tool/output') {
+    const raw = event.data?.result ?? event.data?.output ?? event.data?.content
+    if (typeof raw === 'string') return raw.length
+    if (Array.isArray(raw)) return textOfContent(raw).length
+    if (raw !== undefined && raw !== null) {
+      try { return JSON.stringify(raw).length } catch { return 0 }
+    }
+  }
+  return 0
+}
+
 export class SessionBrain {
   /**
    * @param {object} options brain options.
@@ -98,12 +117,13 @@ export class SessionBrain {
    * @param {any} options.config normalized config.
    * @param {any} options.logger Cordis logger.
    */
-  constructor({ ctx, config, logger, extraTools = [], hasGlobalTools = () => false }) {
+  constructor({ ctx, config, logger, extraTools = [], hasGlobalTools = () => false, onSessionChars }) {
     this.ctx = ctx
     this.config = config
     this.logger = logger
     this.extraTools = extraTools
     this.hasGlobalTools = hasGlobalTools
+    this.onSessionChars = typeof onSessionChars === 'function' ? onSessionChars : undefined
     this.waiters = new Map()
     this.ensuring = new Map()
     this.gate = new Semaphore(config.llm.maxConcurrency)
@@ -133,13 +153,16 @@ export class SessionBrain {
 
   /**
    * Deterministic DSH session id for a chat (or for the whole bot in bot mode).
+   * When `epoch === 0` (the default), the hash matches the original v1 scheme.
    * @param {string} chatKey canonical OneBot chat key.
    * @param {string} selfId bot account id.
+   * @param {number} [epoch] rotation epoch (>= 0).
    */
-  sessionIdFor(chatKey, selfId) {
+  sessionIdFor(chatKey, selfId, epoch = 0) {
     const scope = this.config.sessionMode === 'bot' ? 'bot' : chatKey
     const parts = ['dsh-onebot/v1', this.config.workspace, this.config.sessionMode, selfId ?? '', scope]
     if (this.config.llm.agentPreset !== undefined) parts.push(`agentPreset=${this.config.llm.agentPreset}`)
+    if (Number.isInteger(epoch) && epoch > 0) parts.push(`epoch=${epoch}`)
     const hash = createHash('sha256')
       .update(parts.join('\n'))
       .digest('hex')
@@ -189,6 +212,44 @@ export class SessionBrain {
         return { text, sessionId }
       } finally {
         this.requestContexts.delete(agent)
+      }
+    } finally {
+      this.gate.release()
+    }
+  }
+
+  /**
+   * Run a short read-only summarization turn on an expiring session before rotating.
+   * All tool calls are blocked by the per-agent guard during this turn.
+   * @param {{ sessionId: string, prompt: string, timeoutMs?: number }} request summary request.
+   * @returns {Promise<string>}
+   */
+  async summarize({ sessionId, prompt, timeoutMs = 25000 }) {
+    await this.gate.acquire()
+    try {
+      if (this.disposed) throw new Error('onebot plugin was disposed')
+      const live = this.ctx.agents.get(sessionId)
+      if (live === undefined) {
+        const resolved = await this.ctx.sessionController?.resolveAgent?.(sessionId)
+        if (!(resolved !== null && typeof resolved === 'object' && 'agent' in resolved)) {
+          return ''
+        }
+        await this.#configureAgent(resolved.agent)
+        this.#ensureApprovalSupport(resolved.agent)
+        this.requestContexts.set(resolved.agent, { summaryOnly: true })
+        try {
+          return (await this.#runTurn(resolved.agent, prompt, timeoutMs)).trim()
+        } finally {
+          this.requestContexts.delete(resolved.agent)
+        }
+      }
+      await this.#configureAgent(live)
+      this.#ensureApprovalSupport(live)
+      this.requestContexts.set(live, { summaryOnly: true })
+      try {
+        return (await this.#runTurn(live, prompt, timeoutMs)).trim()
+      } finally {
+        this.requestContexts.delete(live)
       }
     } finally {
       this.gate.release()
@@ -418,9 +479,15 @@ export class SessionBrain {
       }
       removeGuard = tools.guard((exec) => {
         if (exec?.agent !== undefined && exec.agent !== agent) return undefined
+        const context = brain.requestContexts.get(agent)
+        if (context?.summaryOnly === true) {
+          return {
+            reason: '当前是会话轮转前的只读摘要回合，不允许调用任何工具，请直接输出简短的纯文本交接摘要。',
+            info: { name: 'OneBotSummaryOnly', code: 'ONEBOT_SUMMARY_ONLY' },
+          }
+        }
         const mode = brain.config?.approval?.mode ?? 'standard'
         if (mode === 'off') return undefined
-        const context = brain.requestContexts.get(agent)
         if (context === undefined || context.isAdmin === true || context.approved === true) return undefined
         if (SAFE_TOOL_NAMES.has(exec?.name)) return undefined
         if (mode === 'standard') {
@@ -504,6 +571,12 @@ export class SessionBrain {
   }
 
   #onSessionEvent(session, event) {
+    if (this.onSessionChars !== undefined && typeof session?.id === 'string' && session.id.startsWith('onebot-')) {
+      const chars = estimateEventChars(event)
+      if (chars > 0) {
+        try { this.onSessionChars(session.id, chars) } catch {}
+      }
+    }
     const set = this.waiters.get(session.id)
     if (set === undefined || set.size === 0) return
     for (const waiter of [...set]) {
@@ -568,7 +641,7 @@ export class SessionBrain {
     waiter.reject(error)
   }
 
-  #runTurn(agent, prompt) {
+  #runTurn(agent, prompt, timeoutOverrideMs) {
     if (this.disposed) return Promise.reject(new Error('onebot plugin was disposed'))
     if (this.ctx.agents.get(agent.id) !== agent) {
       return Promise.reject(new Error('DSH 会话已不在运行中'))
@@ -580,7 +653,9 @@ export class SessionBrain {
       content: [{ type: 'text', text: prompt }],
       source: { kind: 'user' },
     }
-    const timeoutMs = this.config.llm.timeoutMs
+    const timeoutMs = typeof timeoutOverrideMs === 'number' && timeoutOverrideMs > 0
+      ? timeoutOverrideMs
+      : this.config.llm.timeoutMs
     return new Promise((resolve, reject) => {
       const waiter = {
         sessionId,

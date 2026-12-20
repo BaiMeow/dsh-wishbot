@@ -207,7 +207,27 @@ export function normalizeConfig(input) {
   const approvalGrantMinutes = optionalInteger(approvalRaw.grantMinutes, 15, 'approval.grantMinutes', { min: 0, max: 1440 })
 
   const maxMessageChars = integerValue(raw.maxMessageChars, 1500, 'maxMessageChars', { min: 50, max: 20000 })
-  const historyLimit = integerValue(raw.historyLimit, 12, 'historyLimit', { min: 0, max: 100 })
+  const historyLimit = integerValue(raw.historyLimit, 12, 'historyLimit', { min: 0, max: 200 })
+  const contextRaw = raw.context !== null && typeof raw.context === 'object' && !Array.isArray(raw.context) ? raw.context : {}
+  const contextMode = trimmed(contextRaw.mode) ?? 'delta'
+  if (contextMode !== 'delta' && contextMode !== 'legacy') {
+    throw new Error('onebot: context.mode must be "delta" or "legacy"')
+  }
+  const context = {
+    mode: contextMode,
+    persistHistory: booleanValue(contextRaw.persistHistory, true, 'context.persistHistory'),
+    maxChats: optionalInteger(contextRaw.maxChats, 500, 'context.maxChats', { min: 1, max: 5000 }),
+    bootstrapMessages: optionalInteger(contextRaw.bootstrapMessages, 16, 'context.bootstrapMessages', { min: 0, max: 100 }),
+    deltaMessages: optionalInteger(contextRaw.deltaMessages, 20, 'context.deltaMessages', { min: 0, max: 100 }),
+    filterHandlerNoise: booleanValue(contextRaw.filterHandlerNoise, true, 'context.filterHandlerNoise'),
+    resolveQuote: booleanValue(contextRaw.resolveQuote, true, 'context.resolveQuote'),
+    idleResetMinutes: optionalInteger(contextRaw.idleResetMinutes, 120, 'context.idleResetMinutes', { min: 0, max: 10080 }),
+    maxTurnsPerSession: optionalInteger(contextRaw.maxTurnsPerSession, 50, 'context.maxTurnsPerSession', { min: 0, max: 1000 }),
+    maxSessionChars: optionalInteger(contextRaw.maxSessionChars, 120000, 'context.maxSessionChars', { min: 0, max: 2000000 }),
+    handoffSummary: booleanValue(contextRaw.handoffSummary, true, 'context.handoffSummary'),
+    memoryEnabled: booleanValue(contextRaw.memoryEnabled, false, 'context.memoryEnabled'),
+    memoryMaxChars: optionalInteger(contextRaw.memoryMaxChars, 1500, 'context.memoryMaxChars', { min: 100, max: 20000 }),
+  }
   const timeZone = trimmed(raw.timeZone) ?? 'Asia/Shanghai'
   try {
     new Intl.DateTimeFormat('en-US', { timeZone }).format(0)
@@ -235,6 +255,7 @@ export function normalizeConfig(input) {
     mentionInGroup: booleanValue(raw.mentionInGroup, true, 'mentionInGroup'),
     maxMessageChars,
     historyLimit,
+    context,
     timeZone,
     scaffold: booleanValue(raw.scaffold, true, 'scaffold'),
     onebot: {

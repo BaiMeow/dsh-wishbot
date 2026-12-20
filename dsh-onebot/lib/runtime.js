@@ -10,10 +10,11 @@
 import path from 'node:path'
 import { ApprovalQueue } from './approval.js'
 import { chatAllowed, userAllowed } from './config.js'
+import { ContextManager, MemoryStore } from './context.js'
 import { HandlerEngine, serializeError } from './handlers.js'
 import { SessionBrain } from './llm.js'
-import { oneBotId, parseIncomingEvent, segmentToDisplay, splitText } from './onebot.js'
-import { RecentHistory, buildApprovedPrompt, buildFallbackPrompt, buildSchedulePrompt } from './prompt.js'
+import { normalizeSegments, oneBotId, parseIncomingEvent, segmentToDisplay, splitText } from './onebot.js'
+import { RecentHistory, buildApprovedPrompt, buildFallbackPrompt, buildHandoffPrompt, buildSchedulePrompt } from './prompt.js'
 import { ScheduleManager } from './scheduler.js'
 import { JsonState } from './state.js'
 import { createOneBotTools } from './tools.js'
@@ -22,6 +23,25 @@ import { prepareWorkspace } from './workspace.js'
 
 const DEDUPE_TTL_MS = 120 * 1000
 const DEDUPE_MAX = 5000
+const QUOTE_FETCH_TIMEOUT_MS = 2500
+const HANDOFF_TIMEOUT_MS = 25000
+
+function effectiveHistoryLimit(cfg) {
+  if (cfg.historyLimit === 0) return 0
+  if (cfg.context?.mode === 'delta') {
+    return Math.max(cfg.historyLimit, cfg.context.bootstrapMessages, cfg.context.deltaMessages)
+  }
+  return cfg.historyLimit
+}
+
+function firstMessageId(response) {
+  const list = Array.isArray(response) ? response : [response]
+  for (const item of list) {
+    const id = item?.message_id ?? item?.data?.message_id
+    if (id !== undefined && id !== null && String(id) !== '') return String(id)
+  }
+  return undefined
+}
 
 class RecentMessageSet {
   constructor(ttlMs, max) {
@@ -71,10 +91,25 @@ function outgoingText(content) {
 export function createRuntime({ ctx, config: initialConfig, logger }) {
   let config = initialConfig
   let disposed = false
-  const history = new RecentHistory(config.historyLimit)
+  const dataDir = path.dirname(config.dataFile)
+  const history = new RecentHistory(effectiveHistoryLimit(config), {
+    maxChats: config.context.maxChats,
+    file: path.join(dataDir, 'history.json'),
+    persist: config.context.persistHistory,
+    logger,
+  })
+  const contextManager = new ContextManager({
+    file: path.join(dataDir, 'context-meta.json'),
+    logger,
+  })
+  const memoryStore = new MemoryStore({
+    dir: path.join(dataDir, 'memory'),
+    logger,
+  })
+  const sessionToBase = new Map()
   const engine = new HandlerEngine({ handlersDir: config.handlersDir, logger })
   const stateStore = new JsonState(config.dataFile, logger)
-  const schedulesFile = path.join(path.dirname(config.dataFile), 'schedules.json')
+  const schedulesFile = path.join(dataDir, 'schedules.json')
   const scheduler = new ScheduleManager({
     file: schedulesFile,
     timeZone: config.timeZone,
@@ -89,6 +124,7 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     getTransport: () => transport,
     getHistory: () => history,
     getScheduler: () => scheduler,
+    getMemory: () => memoryStore,
     getRequestContext: (agent) => brain.getRequestContext(agent),
     sendRaw: (chat, content, connection, options) => sendRaw(chat, content, connection, options),
   })
@@ -98,6 +134,10 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     logger,
     extraTools: onebotTools,
     hasGlobalTools: () => globalToolsActive,
+    onSessionChars: (sessionId, chars) => {
+      const baseSessionId = sessionToBase.get(sessionId) ?? sessionId
+      contextManager.addChars(baseSessionId, chars)
+    },
   })
   const dedupe = new RecentMessageSet(DEDUPE_TTL_MS, DEDUPE_MAX)
   const queues = new Map()
@@ -144,6 +184,13 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
           concurrency: config.llm.maxConcurrency,
         },
         schedules: scheduler.summary(),
+        context: {
+          mode: config.context.mode,
+          persistHistory: config.context.persistHistory,
+          cachedChats: history.byChat.size,
+          memoryEnabled: config.context.memoryEnabled,
+          ...contextManager.summary(),
+        },
         approval: {
           mode: config.approval.mode,
           ...approvals.summary(),
@@ -185,20 +232,142 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     return parsed.chat.type === 'group' ? `QQ 群 ${parsed.chat.id}` : `QQ 私聊 ${parsed.chat.id}`
   }
 
-  function historyForFallback(chatKey, currentSeq) {
-    // Keep assistant replies (including replies produced while this message was
-    // queued), but hide this message and user messages that arrived after it.
-    return history.snapshot(chatKey).filter((entry) => entry.role !== 'user' || entry.seq < currentSeq)
+  async function resolveQuote(parsed, selectedEntries, connection) {
+    if (!config.context.resolveQuote || !parsed?.replyTo) return undefined
+    const targetId = String(parsed.replyTo)
+    if (Array.isArray(selectedEntries) && selectedEntries.some((entry) => entry.messageId === targetId)) {
+      return undefined
+    }
+    const local = history.findByMessageId(parsed.chatKey, targetId)
+    if (local !== undefined) {
+      return { role: local.role, name: local.name, userId: local.userId, text: local.text }
+    }
+    if (!connection) return undefined
+    let timer
+    try {
+      const data = await Promise.race([
+        transport.request('get_msg', { message_id: oneBotId(targetId) }, { connection }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('quote fetch timeout')), QUOTE_FETCH_TIMEOUT_MS)
+          timer.unref?.()
+        }),
+      ])
+      if (!data || typeof data !== 'object') return undefined
+      const segments = normalizeSegments(data)
+      const text = segments.map((segment) => segmentToDisplay(segment, parsed.selfId || lastSelfId)).join('').trim()
+      if (text === '') return undefined
+      const senderRaw = data.sender !== null && typeof data.sender === 'object' ? data.sender : {}
+      const userId = senderRaw.user_id ?? data.user_id
+      const name = String(senderRaw.card || senderRaw.nickname || userId || '未知发送者')
+      return {
+        role: String(userId ?? '') === String(parsed.selfId || lastSelfId) ? 'assistant' : 'user',
+        name,
+        userId: userId !== undefined && userId !== null && String(userId) !== '' ? String(userId) : undefined,
+        text,
+      }
+    } catch (error) {
+      debug(`[onebot] could not resolve quoted message ${targetId} in ${parsed.chatKey}: ${error?.message ?? error}`)
+      return undefined
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
   }
 
-  async function sendRaw(chat, content, connection, { quote = false, at = false, replyTo, replySeq, record = false } = {}) {
+  async function loadMemoryBlocks(baseSessionId, chatKey, isColdStart) {
+    if (!config.context.memoryEnabled) return { blocks: [], delivered: [] }
+    let loaded
+    try {
+      loaded = await memoryStore.loadForChat(chatKey)
+    } catch (error) {
+      logger.warn(`[onebot] failed to load memory for ${chatKey}: ${error?.message ?? error}`)
+      return { blocks: [], delivered: [] }
+    }
+    const blocks = []
+    const delivered = []
+    if (loaded.global) {
+      const seenHash = contextManager.getInjectedMemoryHash(baseSessionId, loaded.global.scopeKey)
+      if (isColdStart || seenHash !== loaded.global.hash) {
+        blocks.push({ label: '全局备忘', text: loaded.global.text })
+        delivered.push({ scopeKey: loaded.global.scopeKey, hash: loaded.global.hash })
+      }
+    }
+    if (loaded.chat) {
+      const seenHash = contextManager.getInjectedMemoryHash(baseSessionId, loaded.chat.scopeKey)
+      if (isColdStart || seenHash !== loaded.chat.hash) {
+        blocks.push({ label: `当前聊天 (${chatKey})`, text: loaded.chat.text })
+        delivered.push({ scopeKey: loaded.chat.scopeKey, hash: loaded.chat.hash })
+      }
+    }
+    return { blocks, delivered }
+  }
+
+  async function prepareSessionTurn(chatKey, selfId, currentSeq, parsed, connection) {
+    const baseSessionId = brain.sessionIdFor(chatKey, selfId, 0)
+    const now = Date.now()
+    let meta = contextManager.get(baseSessionId)
+    const rotation = contextManager.shouldRotate(baseSessionId, now, config.context)
+    if (rotation.rotate) {
+      const oldSessionId = brain.sessionIdFor(chatKey, selfId, meta.epoch)
+      let handoffSummary = ''
+      if (config.context.handoffSummary && meta.turnCount > 0) {
+        try {
+          handoffSummary = await brain.summarize({
+            sessionId: oldSessionId,
+            prompt: buildHandoffPrompt(config.timeZone),
+            timeoutMs: HANDOFF_TIMEOUT_MS,
+          })
+        } catch (error) {
+          logger.warn(`[onebot] handoff summary skipped before rotating "${oldSessionId}": ${error?.message ?? error}`)
+        }
+      }
+      meta = contextManager.rotate(baseSessionId, { handoffSummary, now })
+      logger.info(`[onebot] rotated session for ${chatKey} to epoch ${meta.epoch} (reason=${rotation.reason}, handoff=${handoffSummary ? 'yes' : 'no'})`)
+    }
+    const sessionId = brain.sessionIdFor(chatKey, selfId, meta.epoch)
+    sessionToBase.set(sessionId, baseSessionId)
+    const isColdStart = meta.turnCount === 0
+    const lastInjectedSeq = contextManager.getCursor(baseSessionId, chatKey)
+    const historyResult = history.forTurn(chatKey, currentSeq, {
+      mode: config.context.mode,
+      isColdStart,
+      lastInjectedSeq,
+      bootstrapLimit: config.context.bootstrapMessages,
+      deltaLimit: config.context.deltaMessages,
+      filterHandlerNoise: config.context.filterHandlerNoise,
+    })
+    const handoff = contextManager.pendingHandoff(baseSessionId)
+    const memory = await loadMemoryBlocks(baseSessionId, chatKey, isColdStart)
+    const quote = await resolveQuote(parsed, historyResult.entries, connection)
+    const charsBefore = meta.approxChars
+    const latestCursorSeq = currentSeq ?? history.lastSeq(chatKey)
+    return {
+      baseSessionId,
+      sessionId,
+      historyResult,
+      handoff,
+      memoryBlocks: memory.blocks,
+      quote,
+      commit(promptLength = 0) {
+        if (latestCursorSeq > 0) contextManager.advanceCursor(baseSessionId, chatKey, latestCursorSeq)
+        if (handoff) contextManager.markHandoffInjected(baseSessionId)
+        for (const item of memory.delivered) {
+          contextManager.markMemoryInjected(baseSessionId, item.scopeKey, item.hash)
+        }
+        const afterChars = contextManager.get(baseSessionId).approxChars
+        const fallbackChars = afterChars === charsBefore ? promptLength : 0
+        contextManager.recordTurn(baseSessionId, { chars: fallbackChars, now: Date.now() })
+      },
+    }
+  }
+
+  async function sendRaw(chat, content, connection, { quote = false, at = false, replyTo, replySeq, record = false, source = 'llm', handlerName } = {}) {
     if (isSegmentArray(content)) {
       const action = chat.type === 'group' ? 'send_group_msg' : 'send_private_msg'
       const params = chat.type === 'group'
         ? { group_id: oneBotId(chat.groupId ?? chat.id), message: content }
         : { user_id: oneBotId(chat.userId ?? chat.id), message: content }
       const data = await transport.request(action, params, { connection })
-      if (record) history.addBot(chat.key, outgoingText(content))
+      if (record) history.addBot(chat.key, outgoingText(content), Date.now(), { messageId: firstMessageId(data), source, handlerName })
       return [data]
     }
     if (typeof content !== 'string') throw new TypeError('reply content must be a string or a non-empty OneBot segment array')
@@ -246,7 +415,7 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
         }
       }
     }
-    if (record) history.addBot(chat.key, content)
+    if (record) history.addBot(chat.key, content, Date.now(), { messageId: firstMessageId(results[0]), source, handlerName })
     return results
   }
 
@@ -254,7 +423,15 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     const quote = parsed.chat.type === 'group'
       && (typeof options.quote === 'boolean' ? options.quote : config.quoteReply)
     const at = typeof options.at === 'boolean' ? options.at : (config.mentionInGroup && parsed.chat.type === 'group')
-    return { quote, at, replyTo: parsed.messageId, replySeq: parsed.messageSeq, record: true }
+    return {
+      quote,
+      at,
+      replyTo: parsed.messageId,
+      replySeq: parsed.messageSeq,
+      record: true,
+      source: options.source ?? 'handler',
+      handlerName: options.handlerName,
+    }
   }
 
   function actionHelpers(connection) {
@@ -294,7 +471,7 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     }
   }
 
-  function createHandlerContext(parsed, connection, handlersMeta) {
+  function createHandlerContext(parsed, connection, handlersMeta, getActiveHandlerName = () => undefined) {
     const actions = actionHelpers(connection)
     const state = {
       get: (key, fallback) => stateStore.get(key, fallback),
@@ -329,14 +506,19 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
         description: handler.description,
         file: path.basename(handler.file),
       })),
-      reply: (content, options = {}) => sendRaw(parsed.chat, content, connection, replyOptions(parsed, options ?? {})),
+      reply: (content, options = {}) => sendRaw(
+        parsed.chat,
+        content,
+        connection,
+        replyOptions(parsed, { ...(options ?? {}), source: 'handler', handlerName: getActiveHandlerName() }),
+      ),
       actions,
       state,
       logger: handlerLogger,
     }
   }
 
-  async function runHandlers(handlerCtx, snapshot) {
+  async function runHandlers(handlerCtx, snapshot, setActiveHandlerName = () => {}) {
     const loadErrors = snapshot.errors
     for (const handler of snapshot.handlers) {
       let matched
@@ -352,10 +534,17 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
         }
       }
       if (!matched) continue
+      setActiveHandlerName(handler.name)
       try {
         const result = await handler.handle(handlerCtx, matched)
-        if (result === false) continue
-        if (result !== null && typeof result === 'object' && !Array.isArray(result) && result.handled === false) continue
+        if (result === false) {
+          setActiveHandlerName(undefined)
+          continue
+        }
+        if (result !== null && typeof result === 'object' && !Array.isArray(result) && result.handled === false) {
+          setActiveHandlerName(undefined)
+          continue
+        }
 
         if (typeof result === 'string') {
           if (result.trim() !== '') await handlerCtx.reply(result)
@@ -387,14 +576,21 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
   }
 
   async function runFallback(parsed, connection, outcome, currentSeq) {
-    const sessionId = brain.sessionIdFor(parsed.chatKey, parsed.selfId)
+    const turn = await prepareSessionTurn(parsed.chatKey, parsed.selfId, currentSeq, parsed, connection)
+    const { baseSessionId, sessionId, historyResult, handoff, memoryBlocks, quote } = turn
     const senderIsAdmin = config.admins.includes(parsed.userId)
     const trust = senderIsAdmin
       ? { trusted: true }
       : approvals.isTrusted({ userId: parsed.userId, chatKey: parsed.chatKey })
     const prompt = buildFallbackPrompt({
       parsed,
-      history: historyForFallback(parsed.chatKey, currentSeq),
+      history: historyResult.entries,
+      omittedCount: historyResult.omittedCount,
+      isDelta: historyResult.isDelta,
+      contextMode: config.context.mode,
+      quote,
+      handoff,
+      memoryBlocks,
       reason: {
         kind: outcome.reason,
         handlerName: outcome.handlerName,
@@ -418,6 +614,7 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
         chat: parsed.chat,
         connection,
         payload: {
+          baseSessionId,
           sessionId,
           parsed,
           title: chatTitleFor(parsed),
@@ -431,6 +628,7 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
       connection,
       parsed,
       replied: false,
+      source: 'llm',
     }
 
     try {
@@ -441,7 +639,8 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
         approvalContext,
         requestContext,
       })
-      debug(`[onebot] LLM turn completed for ${parsed.chatKey} (replied=${requestContext.replied})`)
+      turn.commit(prompt.length)
+      debug(`[onebot] LLM turn completed for ${parsed.chatKey} (replied=${requestContext.replied}, delta=${historyResult.isDelta}, entries=${historyResult.entries.length})`)
     } catch (error) {
       noteError('llm-fallback', error)
       logger.error(`[onebot] LLM fallback failed for ${parsed.chatKey}: ${error?.stack ?? error}`)
@@ -461,27 +660,35 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     if (disposed || !config.llm.enabled) return
     const chatKey = entry.chat?.key
     if (!chatKey) return
-    const sessionId = entry.payload?.sessionId || brain.sessionIdFor(chatKey, lastSelfId)
     const title = entry.payload?.title || (entry.chat.type === 'group' ? `QQ 群 ${entry.chat.id}` : `QQ 私聊 ${entry.chat.id}`)
-    const prompt = buildApprovedPrompt(entry, config.timeZone)
     await enqueue(chatKey, async () => {
       if (disposed) return
+      const turn = await prepareSessionTurn(chatKey, lastSelfId, undefined, entry.payload?.parsed, entry.connection)
+      const prompt = buildApprovedPrompt(entry, config.timeZone, {
+        handoff: turn.handoff,
+        memoryBlocks: turn.memoryBlocks,
+        history: turn.historyResult.entries,
+        omittedCount: turn.historyResult.omittedCount,
+        quote: turn.quote,
+      })
       const requestContext = {
         chat: entry.chat,
         chatKey,
         connection: entry.connection,
         parsed: entry.payload?.parsed,
         replied: false,
+        source: 'approval',
       }
-      logger.info(`[onebot] resuming approved request #${entry.code} in session ${sessionId}`)
+      logger.info(`[onebot] resuming approved request #${entry.code} in session ${turn.sessionId}`)
       try {
         await brain.ask({
-          sessionId,
+          sessionId: turn.sessionId,
           prompt,
           title,
           approvalContext: { isAdmin: false, approved: true },
           requestContext,
         })
+        turn.commit(prompt.length)
       } catch (error) {
         noteError('approval-resume', error)
         logger.error(`[onebot] approved continuation failed for #${entry.code}: ${error?.stack ?? error}`)
@@ -496,14 +703,31 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
 
   async function runScheduledTask(task) {
     if (disposed || !config.llm.enabled) return
-    const sessionId = task.sessionId || brain.sessionIdFor(task.chatKey ?? 'schedule', lastSelfId)
-    const prompt = buildSchedulePrompt(task, config.timeZone)
-    logger.info(`[onebot] running scheduled task "${task.name}" (#${task.id}) in session ${sessionId}`)
-    await brain.ask({
-      sessionId,
-      prompt,
-      title: task.chatKey ? `定时任务 ${task.name}` : `OneBot 定时任务`,
-    })
+    const execute = async () => {
+      if (disposed) return
+      const baseSessionId = task.sessionId || brain.sessionIdFor(task.chatKey ?? 'schedule', lastSelfId, 0)
+      const meta = contextManager.get(baseSessionId)
+      const sessionId = task.sessionId || brain.sessionIdFor(task.chatKey ?? 'schedule', lastSelfId, meta.epoch)
+      sessionToBase.set(sessionId, baseSessionId)
+      const prompt = buildSchedulePrompt(task, config.timeZone)
+      const charsBefore = meta.approxChars
+      logger.info(`[onebot] running scheduled task "${task.name}" (#${task.id}) in session ${sessionId}`)
+      await brain.ask({
+        sessionId,
+        prompt,
+        title: task.chatKey ? `定时任务 ${task.name}` : `OneBot 定时任务`,
+      })
+      const afterChars = contextManager.get(baseSessionId).approxChars
+      contextManager.recordTurn(baseSessionId, {
+        chars: afterChars === charsBefore ? prompt.length : 0,
+        now: Date.now(),
+      })
+    }
+    if (task.chatKey) {
+      await enqueue(task.chatKey, execute)
+    } else {
+      await execute()
+    }
   }
 
   function registerGlobalTools() {
@@ -606,9 +830,11 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
         }
       }
 
-      const handlerCtx = createHandlerContext(parsed, connection, snapshot.handlers)
-      const outcome = await runHandlers(handlerCtx, snapshot)
+      let activeHandlerName
+      const handlerCtx = createHandlerContext(parsed, connection, snapshot.handlers, () => activeHandlerName)
+      const outcome = await runHandlers(handlerCtx, snapshot, (name) => { activeHandlerName = name })
       if (outcome.handled) {
+        history.markSource(parsed.chatKey, currentSeq, 'handler', outcome.handler.name)
         logger.info(`[onebot] ${parsed.chatKey} handled by "${outcome.handler.name}"`)
         for (const error of outcome.loadErrors ?? []) {
           debug(`[onebot] handler file still failing to load: ${error.file}: ${error.message}`)
@@ -644,6 +870,8 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
       noteError('workspace', error)
       logger.error(`[onebot] workspace preparation failed: ${error?.stack ?? error}`)
     }
+    if (disposed) return
+    await Promise.allSettled([history.load(), contextManager.load()])
     if (disposed) return
     try {
       const snapshot = await engine.load()
@@ -693,6 +921,7 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     } catch (error) {
       logger.warn(`[onebot] handler dispose failed: ${error?.message ?? error}`)
     }
+    tasks.push(history.flush(), contextManager.flush())
     await Promise.allSettled(tasks)
   }
 
@@ -700,7 +929,11 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     if (disposed) return
     config = nextConfig
     brain.setConfig(nextConfig)
-    history.setLimit(nextConfig.historyLimit)
+    history.configure({
+      maxChats: nextConfig.context.maxChats,
+      persist: nextConfig.context.persistHistory,
+    })
+    history.setLimit(effectiveHistoryLimit(nextConfig))
     scheduler.setTimeZone(nextConfig.timeZone)
     approvals.updateOptions({
       ttlMs: nextConfig.approval.ttlMinutes * 60_000,
