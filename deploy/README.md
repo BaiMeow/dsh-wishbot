@@ -79,7 +79,7 @@ chart 默认 values **不包含个人 QQ 号、密钥或私有网关地址**：
 ```yaml
 image:
   repository: ghcr.io/baimeow/dsh-wishbot
-  # 留空默认使用 Chart.appVersion（例如 "0.2.0"）
+  # 留空默认使用 Chart.appVersion（例如 "0.3.0"）
   tag: ""
 
 secret:

@@ -2,7 +2,7 @@
 # to GHCR; override this for another registry.
 image:
   repository: ghcr.io/baimeow/dsh-wishbot
-  # Leave empty to use Chart.appVersion (e.g. "0.2.0").
+  # Leave empty to use Chart.appVersion (e.g. "0.3.0").
   tag: ""
   pullPolicy: IfNotPresent
 imagePullSecrets: []
@@ -78,6 +78,20 @@ onebot:
     mentionInGroup: true
     maxMessageChars: 1500
     historyLimit: 12
+    context:
+      mode: delta
+      persistHistory: true
+      maxChats: 500
+      bootstrapMessages: 16
+      deltaMessages: 20
+      filterHandlerNoise: true
+      resolveQuote: true
+      idleResetMinutes: 120
+      maxTurnsPerSession: 50
+      maxSessionChars: 120000
+      handoffSummary: true
+      memoryEnabled: false
+      memoryMaxChars: 1500
     timeZone: Asia/Shanghai
     onebot:
       # reverse: the OneBot implementation connects to this chart's Service.
