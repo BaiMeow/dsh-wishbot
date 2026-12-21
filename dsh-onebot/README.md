@@ -20,8 +20,9 @@ dsh-onebot（DSH Host 插件）
         ├─▶ bot/handlers/*.mjs ── 匹配/执行成功 ──▶ OneBot 回复
         │        │ 没有匹配 / 抛错（带错误上下文）
         │        ▼
-        └─▶ 持久 DSH 会话（cwd = 工作区）
-                 ├─ 回答用户（最终文本作为 QQ 消息发送）
+        └─▶ 持久 DSH 会话（cwd = 工作区，直接投递进 inbox，无回复超时）
+                 ├─ 需要发 QQ 消息时调用 onebot_send_message 主动发送（否则静默）
+                 ├─ 通过 onebot_schedule_* 管理持久化定时/cron 任务
                  └─ 新增/修改 bot/handlers/*.mjs（下一条消息自动热重载）
 ```
 
@@ -174,26 +175,28 @@ export default {
 
 1. 插件根据 `sessionMode`、`selfId`、聊天键和工作区（以及设置时的 `llm.agentPreset`）计算稳定的会话 ID（`onebot-<hash>`），通过 `ctx.sessionController.resolveAgent` 恢复已有会话；没有时用 `ctx.sessionController.create` 在 `workspace` 中创建。
 2. 插件为会话应用配置的权限策略：确保沙箱至少为 `llm.permissionPreset` 指定的级别，并把审批策略设为 `llm.approvalPolicy`（默认 `never`），避免在无人值守的 QQ 场景中等待网页审批。
-3. 插件只把这条消息的上下文作为 user 消息发给会话：时间、聊天、发送者、发送者权限（管理员/普通用户）、触发原因、最近聊天记录、当前消息（完整渲染，只出现一次），以及有时的加载/执行错误。已加载处理器列表不会附加，当前消息也不会再用纯文本 + 完整渲染 + 消息段 JSON 重复三遍。会话的角色、回复约束、纯文本要求、处理器编写规则等静态指令来自工作区 `AGENTS.md` / `bot/BOT.md`，由 DSH 的工作区指令机制作为系统提示加载并按变化增量更新，**不会在每条消息里重复发送**。
-4. 会话用 DSH agent 工具链处理：只读工具可直接用；非管理员请求在调用会改变状态的工具（写文件、Shell、插件管理、子代理等）前必须先调用管理员审批工具，否则会被每 agent 的工具守卫拦截。管理员消息不受此限制。插件监听该会话的持久事件，用触发消息的 `messageId` 和回合号匹配最终的 `assistant/message` 文本，并在 `turn/end` 时取回。
-5. 取回的最终回答由插件作为 QQ 消息发送（超长自动分片，默认不引用、群聊中默认 @ 发送者；回答里的 Markdown 围栏/反引号会被去掉）。如果会话向工作区写入/修改了处理器，下一条消息会自动热重载。
-6. 会话出错、超时或没有回答时，插件发送 `llm.fallbackErrorMessage` / `llm.emptyReplyMessage`，不会让聊天静默挂起。
+3. 插件把这条消息的上下文作为 user 消息直接投递到会话的原生 inbox（无回复超时，也不阻塞同聊天的代码处理器）：时间、聊天、发送者、发送者权限、触发原因、增量未见消息（冷启动/轮转时带最近窗口与交接摘要）、引用原文、当前消息（只出现一次），以及有时的加载/执行错误。静态角色与约束来自工作区 `AGENTS.md` / `bot/BOT.md`，**不会在每条消息里重复发送**。
+4. 会话用 DSH agent 工具链异步处理：只读工具、`onebot_send_message`（当前聊天）、只读 OneBot 查询和当前聊天的定时任务可直接用；非管理员请求在调用高风险工具（写文件、Shell、插件管理、子代理、跨聊天发送等）前必须先调用 `onebot_admin_approval` 提交异步审批，否则会被每 agent 的工具守卫拦截。管理员消息不受此限制。
+5. Agent 的普通文本输出不会自动发往 QQ；需要通知或回复 QQ 时，由 Agent 调用 `onebot_send_message` 主动发送（可发一条、多条，或不发保持静默；超长自动分片并清理 Markdown 反引号）。如果会话向工作区写入/修改了处理器，下一条消息会自动热重载。
+6. 仅当投递进 DSH 会话本身失败（或关闭 LLM 时处理器抛错），插件才会发送 `llm.fallbackErrorMessage`。
 
 会话会保留完整历史，并显示在 DSH 的会话列表里。静态行为约定放在工作区的 `AGENTS.md` 和 `bot/BOT.md` 中；如果设置里关闭了 `scaffold` 且工作区没有这些说明文件，需要自行提供等价的工作区指令。
 
 ### 管理员审批
 
 - 后备提示里的 `发送者权限` 由 `admins` 列表计算：管理员本人的请求直接放行，普通用户的消息需要时进入审批流程。
-- 非管理员请求如果要写/改/删文件、执行会改变状态的 Shell、安装或移除插件、创建子代理/工作流、修改定时任务等，会话必须先调用 `onebot_admin_approval` 工具。插件会向每个管理员 QQ 私聊发送带编号和操作摘要的确认请求，并等待管理员在任意聊天中回复：
+- 非管理员请求如果要写/改/删文件、执行 Shell、安装或移除插件、创建子代理/工作流、跨聊天发消息或调用写操作 OneBot API，会话必须先调用 `onebot_admin_approval` 工具。插件会向管理员 QQ 私聊发送带短编号（如 `#1`）和操作摘要的确认请求，并立即返回 `status: "pending"`（不阻塞当前聊天）；管理员随时可在任意聊天回复：
 
   ```text
-  /approve <编号>
-  /deny <编号>
+  同意 1
+  拒绝 1
+  /approve 1
+  /deny 1
   ```
 
-  只有一个待确认请求时，管理员直接回复“同意”或“拒绝”也可以。管理员回复按 QQ 发送者校验，不在 `admins` 里的用户不能批准。
-- 审批有效期为 2 分钟；超时、被拒绝或无法联系管理员时，工具返回 `approved: false`，会话不会执行该操作并会告知请求者。
-- 每个 bot 会话注册了一个工具守卫：非管理员请求在获得批准前，只读白名单之外的工具（写文件、Shell、插件管理、子代理、工作流、定时任务、结束任务、目标修改等）都会被拒绝；`read`/`glob`/`grep`/`web_search`/`web_fetch`/`skill`/`cordis_inspect` 等只读工具与审批工具本身可以先用。批准后本次请求的剩余工具调用才会放行，下一条消息重新判断。
+  也支持直接引用审批通知回复“同意”/“拒绝”，以及 `/pending`、`/trust <QQ> [时长]`、`/untrust <QQ>`、`/trusts` 等命令。管理员回复按 QQ 发送者校验，不在 `admins` 里的用户不能批准。
+- 审批默认有效期为 30 分钟（`approval.ttlMinutes` 可调）；管理员同意后自动唤醒会话继续执行（已预授权），并可自动赋予该用户在当前聊天的临时授权（默认 15 分钟，`approval.grantMinutes` 可调，设为 `0` 表示仅本次生效）。
+- 每个 bot 会话注册了一个工具守卫：在默认的 `standard` 模式下，非管理员请求在获得批准前仅拦截高风险操作，放行只读工具、只读 OneBot 查询（`get_*`/`can_send_*`/`check_*`）和当前聊天的定时任务；`strict` 模式拦截全部状态变更工具；`off` 关闭非管理员审批。
 - 审批只覆盖 DSH 会话里的工具调用；代码处理器仍按自己的逻辑处理消息。需要按管理员身份区分时，处理器用 `ctx.isAdmin`（同 `admins` 列表）。`llm.approvalPolicy` 是 DSH 自己的沙箱审批策略，和这里的 QQ 管理员审批是两套机制。
 
 ## 安全与限制
@@ -214,8 +217,8 @@ export default {
 - 反向 WS 升级返回 403：请求带了浏览器 `Origin`，但该来源不在 `onebot.allowedOrigins` 中；OneBot 客户端正常应不带 `Origin`。
 - 健康检查返回 401：插件配置了 access token，请求需要携带 `Authorization: Bearer <token>` 或 `?access_token=<token>`。
 - 健康检查的 `handlers.errors` 非空：对应 `.mjs` 有语法或导出错误；可以发一条会触发后备的消息让 DSH 会话修复，或手动运行 `node --check <文件>`。
-- 后备没有回复：查看 DSH 日志里的 `[onebot] LLM fallback failed ...`；多数是模型/凭据、`agentPreset` 不可用、会话被归档/占用，或超时。可以通过 `llm.timeoutMs` 调整等待时间。
-- 非管理员请求一直不执行：确认它在等待管理员确认；管理员应收到带 `/approve <编号>` 的私聊。没有配置 `admins`、机器人无法私聊管理员，或管理员超时未回复（2 分钟）都会让工具返回未获同意。
+- 会话没有发送 QQ 消息：查看 DSH 日志里的 `[onebot] LLM dispatch failed ...` 或 `[onebot] DSH session ... turn ended with error`；也可在 DSH Web UI 中直接查看对应会话的运行记录（注意 Agent 仅在主动调用 `onebot_send_message` 时才会向 QQ 发消息）。
+- 非管理员请求一直未执行：确认它在等待管理员确认；管理员应收到带编号（如 `#1`）的私聊通知。可在聊天中发送 `/pending` 查看待审批列表；没有配置 `admins`、机器人无法私聊管理员或超过 `approval.ttlMinutes` 过期都会导致未获批准。
 - 机器人/会话尝试写文件时被工具守卫拒绝：如果消息来自非管理员，这是预期行为——会话必须先调用 `onebot_admin_approval` 并得到 `approved: true`。管理员本人的消息不应被这个守卫拦截；若被拦截，检查 `admins` 配置和开发者日志。
 - 机器人会话没有写权限：确认 `llm.permissionPreset` 指向一个至少为 `workspace-write` 的预置，且 `workspace` 是可写目录；在 Windows 上 DSH 自身的工作区写权限策略仍然生效。
 - 处理器代码能读到 `ctx` 但写文件失败：处理器运行在 Host 进程，文件权限与 DSH 会话沙箱不同；请检查操作系统权限和路径。

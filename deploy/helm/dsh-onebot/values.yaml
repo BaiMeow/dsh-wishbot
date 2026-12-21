@@ -79,7 +79,6 @@ onebot:
     maxMessageChars: 1500
     historyLimit: 12
     context:
-      mode: delta
       persistHistory: true
       maxChats: 500
       bootstrapMessages: 16

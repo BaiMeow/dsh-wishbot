@@ -27,7 +27,6 @@ export const Config = Schema.object({
   maxMessageChars: Schema.number().min(50).max(20000).step(1).description('Maximum characters per outgoing text message.').volatile(),
   historyLimit: Schema.number().min(0).max(200).step(1).description('Recent chat messages kept in the local buffer per chat.').volatile(),
   context: Schema.object({
-    mode: Schema.union(['delta', 'legacy']).description('Context injection mode: delta (inject only unseen messages since last turn) or legacy (always inject recent history).'),
     persistHistory: Schema.boolean().description('Persist the recent message buffer to bot/data/history.json across restarts.'),
     maxChats: Schema.number().min(1).max(5000).step(1).description('Maximum number of chats kept in the LRU recent-message cache.'),
     bootstrapMessages: Schema.number().min(0).max(100).step(1).description('Recent messages injected when a session starts or rotates.'),

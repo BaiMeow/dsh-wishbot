@@ -209,12 +209,7 @@ export function normalizeConfig(input) {
   const maxMessageChars = integerValue(raw.maxMessageChars, 1500, 'maxMessageChars', { min: 50, max: 20000 })
   const historyLimit = integerValue(raw.historyLimit, 12, 'historyLimit', { min: 0, max: 200 })
   const contextRaw = raw.context !== null && typeof raw.context === 'object' && !Array.isArray(raw.context) ? raw.context : {}
-  const contextMode = trimmed(contextRaw.mode) ?? 'delta'
-  if (contextMode !== 'delta' && contextMode !== 'legacy') {
-    throw new Error('onebot: context.mode must be "delta" or "legacy"')
-  }
   const context = {
-    mode: contextMode,
     persistHistory: booleanValue(contextRaw.persistHistory, true, 'context.persistHistory'),
     maxChats: optionalInteger(contextRaw.maxChats, 500, 'context.maxChats', { min: 1, max: 5000 }),
     bootstrapMessages: optionalInteger(contextRaw.bootstrapMessages, 16, 'context.bootstrapMessages', { min: 0, max: 100 }),

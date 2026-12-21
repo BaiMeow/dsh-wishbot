@@ -303,8 +303,9 @@ export class RecentHistory {
   }
 
   /**
-   * Select history entries for a turn, supporting both legacy full-window mode
-   * and delta cursor mode (only unseen messages since lastInjectedSeq).
+   * Select history entries for a turn using delta cursor injection (cold start
+   * injects up to `bootstrapLimit`, warm turns inject only unseen messages since
+   * `lastInjectedSeq` up to `deltaLimit`).
    * @param {string} chatKey canonical chat key.
    * @param {number | undefined} currentSeq sequence number of the triggering user message.
    * @param {object} [options] selection options.
@@ -312,7 +313,6 @@ export class RecentHistory {
    */
   forTurn(chatKey, currentSeq, options = {}) {
     const {
-      mode = 'legacy',
       isColdStart = false,
       lastInjectedSeq = 0,
       bootstrapLimit = this.limit,
@@ -322,7 +322,7 @@ export class RecentHistory {
     const all = this.snapshot(chatKey).filter((entry) => (
       currentSeq === undefined || entry.role !== 'user' || entry.seq < currentSeq
     ))
-    const isDelta = mode === 'delta' && !isColdStart
+    const isDelta = !isColdStart
     if (isDelta) {
       let unseen = all.filter((entry) => (
         entry.seq > lastInjectedSeq
@@ -343,8 +343,8 @@ export class RecentHistory {
       }
     }
     let selected = all
-    if (mode === 'delta' && filterHandlerNoise) selected = collapseHandlerNoise(selected)
-    const cap = mode === 'delta' ? Math.max(0, bootstrapLimit) : Math.max(0, this.limit)
+    if (filterHandlerNoise) selected = collapseHandlerNoise(selected)
+    const cap = Math.max(0, bootstrapLimit)
     if (cap === 0) {
       return { entries: [], omittedCount: selected.length, isDelta: false }
     }
@@ -503,7 +503,6 @@ export function buildFallbackPrompt(input) {
     senderIsAdmin = false,
     approvalMode = 'standard',
     senderTrustedUntil,
-    contextMode = 'legacy',
     isDelta = false,
     omittedCount = 0,
     quote,
@@ -545,7 +544,7 @@ export function buildFallbackPrompt(input) {
   const memoryBlock = formatMemoryBlocks(memoryBlocks)
   const historyList = Array.isArray(history) ? history : []
   let historyBlock = ''
-  if (contextMode === 'delta' && isDelta) {
+  if (isDelta) {
     if (historyList.length > 0 || omittedCount > 0) {
       historyBlock = `\n\n[新增消息]\n${formatHistory(historyList, timeZone, omittedCount)}`
     }

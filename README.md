@@ -12,9 +12,9 @@
 
 1. OneBot v11 客户端（NapCat、LLOneBot、Lagrange、go-cqhttp 等）通过 WebSocket 把 QQ 消息发给 `dsh-onebot` 插件。
 2. 插件先在 `bot/handlers/*.mjs` 中找匹配的代码处理器；匹配到就由代码直接处理并回复。
-3. 没有任何处理器匹配，或匹配/执行时抛错，插件把时间、聊天、发送者、发送者权限、触发原因、错误、最近聊天记录和当前消息发给一个持久的 DSH 会话。会话的 cwd 就是这个工作区，最终回答会作为 QQ 消息回复。
-4. 这个 DSH 会话可以直接回答，也可以在管理员请求或管理员同意后在工作区新增/修改处理器代码来“学会”新能力；下一条消息会自动加载新代码。
-5. 非管理员触发 DSH 后备时，如果要执行会改变状态的操作（写文件、Shell、插件管理、子代理等），会话必须先调用管理员审批工具；`admins` 中的管理员在 QQ 里回复 `/approve <编号>` 或 `/deny <编号>` 后才放行。纯聊天和只读工具不需要审批。
+3. 没有任何处理器匹配，或匹配/执行时抛错，插件把时间、聊天、发送者、发送者权限、触发原因、错误、增量聊天上下文和当前消息直接投递进持久的 DSH 会话 inbox（无回复超时限制）。会话的 cwd 就是这个工作区，需要发 QQ 消息时通过 `onebot_send_message` 工具主动发送（也可静默不发）。
+4. 这个 DSH 会话可以直接交流、执行任务或管理定时任务，也可以在管理员请求或管理员同意后在工作区新增/修改处理器代码来“学会”新能力；下一条消息会自动加载新代码。
+5. 非管理员触发 DSH 会话时，如果要执行高风险操作（写文件、Shell、插件管理、子代理、跨聊天发送等），会话必须先调用异步管理员审批工具；`admins` 中的管理员在 QQ 里回复 `同意 <编号>` 或 `拒绝 <编号>`（也支持引用回复和 `/trust`）后自动恢复执行。纯聊天、只读查询和当前聊天的定时提醒默认不需要审批。
 
 ## 快速检查
 
@@ -48,12 +48,14 @@
 ## 测试
 
 ```powershell
-node --test tests/unit.test.mjs          # 单元测试：配置、解析、热重载、状态、DSH 会话桥、超时取消
-node --test tests/approval.test.mjs      # 单元测试：管理员审批命令与请求队列
-node --test tests/runtime-reload.test.mjs # 集成测试：volatile 配置热更新与结构变更时重启运行时
-node --test tests/forward-mode.test.mjs  # 集成测试：正向 WS 的 token 传递与回复格式
-node tests/mock-onebot.mjs code          # 对运行中的插件跑代码处理器场景（需要 DSH 已启动且插件使用反向 WS）
-node tests/mock-onebot.mjs group "ping"  # 发送一条群消息并等待回复
+node --test tests/unit.test.mjs            # 单元测试：配置、解析、热重载、状态、DSH 会话桥、回合权限隔离
+node --test tests/approval.test.mjs        # 单元测试：异步管理员审批与临时授权
+node --test tests/context.test.mjs         # 单元测试：增量上下文游标、LRU 持久化、会话轮转与长期记忆
+node --test tests/tools-scheduler.test.mjs # 单元测试：OneBot 主动消息工具与定时任务调度
+node --test tests/runtime-reload.test.mjs  # 集成测试：volatile 配置热更新与结构变更时重启运行时
+node --test tests/forward-mode.test.mjs    # 集成测试：正向 WS 的 token 传递与处理器回复格式
+node tests/mock-onebot.mjs code            # 对运行中的插件跑代码处理器场景（需要 DSH 已启动且插件使用反向 WS）
+node tests/mock-onebot.mjs group "ping"    # 发送一条群消息并等待回复
 ```
 
 `tests/mock-onebot.mjs` 是一个最小的 OneBot v11 反向 WebSocket 测试客户端；它会对插件发出的每个动作返回成功响应。

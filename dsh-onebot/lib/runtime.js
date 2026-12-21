@@ -28,10 +28,7 @@ const HANDOFF_TIMEOUT_MS = 25000
 
 function effectiveHistoryLimit(cfg) {
   if (cfg.historyLimit === 0) return 0
-  if (cfg.context?.mode === 'delta') {
-    return Math.max(cfg.historyLimit, cfg.context.bootstrapMessages, cfg.context.deltaMessages)
-  }
-  return cfg.historyLimit
+  return Math.max(cfg.historyLimit, cfg.context.bootstrapMessages, cfg.context.deltaMessages)
 }
 
 function firstMessageId(response) {
@@ -184,7 +181,6 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
         },
         schedules: scheduler.summary(),
         context: {
-          mode: config.context.mode,
           persistHistory: config.context.persistHistory,
           cachedChats: history.byChat.size,
           memoryEnabled: config.context.memoryEnabled,
@@ -327,7 +323,6 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     const isColdStart = meta.turnCount === 0
     const lastInjectedSeq = contextManager.getCursor(baseSessionId, chatKey)
     const historyResult = history.forTurn(chatKey, currentSeq, {
-      mode: config.context.mode,
       isColdStart,
       lastInjectedSeq,
       bootstrapLimit: config.context.bootstrapMessages,
@@ -586,7 +581,6 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
       history: historyResult.entries,
       omittedCount: historyResult.omittedCount,
       isDelta: historyResult.isDelta,
-      contextMode: config.context.mode,
       quote,
       handoff,
       memoryBlocks,

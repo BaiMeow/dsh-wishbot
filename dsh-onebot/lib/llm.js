@@ -392,7 +392,7 @@ export class SessionBrain {
             type: 'object',
             properties: {
               approved: { type: 'boolean' },
-              status: { type: 'string', enum: ['approved', 'pending', 'denied', 'timeout', 'unavailable'] },
+              status: { type: 'string', enum: ['approved', 'pending', 'unavailable'] },
               code: { type: 'string' },
               detail: { type: 'string' },
             },
@@ -437,7 +437,7 @@ export class SessionBrain {
           }
           const approved = result?.approved === true
           if (approved) context.approved = true
-          const status = ['approved', 'pending', 'denied', 'timeout', 'unavailable'].includes(result?.status)
+          const status = ['approved', 'pending', 'unavailable'].includes(result?.status)
             ? result.status
             : (approved ? 'approved' : 'unavailable')
           const out = {

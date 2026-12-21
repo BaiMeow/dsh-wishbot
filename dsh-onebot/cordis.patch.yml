@@ -11,12 +11,29 @@
         dataFile: 'bot/data/state.json'
         allowedChats: []
         admins: []
-        sessionMode: 'chat'
+        approval:
+          mode: 'standard'
+          ttlMinutes: 30
+          grantMinutes: 15
+        sessionMode: 'bot'
         groupRequireAt: false
         quoteReply: false
         mentionInGroup: true
         maxMessageChars: 1500
         historyLimit: 12
+        context:
+          persistHistory: true
+          maxChats: 500
+          bootstrapMessages: 16
+          deltaMessages: 20
+          filterHandlerNoise: true
+          resolveQuote: true
+          idleResetMinutes: 120
+          maxTurnsPerSession: 50
+          maxSessionChars: 120000
+          handoffSummary: true
+          memoryEnabled: false
+          memoryMaxChars: 1500
         timeZone: 'Asia/Shanghai'
         scaffold: true
         onebot:

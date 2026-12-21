@@ -63,7 +63,6 @@ function makeParsed(chatKey, userId, text, extra = {}) {
 
 test('context config defaults and schema validation', () => {
   const config = normalizeConfig({})
-  assert.equal(config.context.mode, 'delta')
   assert.equal(config.context.persistHistory, true)
   assert.equal(config.context.maxChats, 500)
   assert.equal(config.context.bootstrapMessages, 16)
@@ -77,15 +76,14 @@ test('context config defaults and schema validation', () => {
   assert.equal(config.context.memoryEnabled, false)
   assert.equal(config.context.memoryMaxChars, 1500)
 
-  assert.throws(() => normalizeConfig({ context: { mode: 'invalid' } }), /context\.mode/)
   assert.throws(() => normalizeConfig({ context: { maxChats: 0 } }), /context\.maxChats/)
   assert.throws(() => normalizeConfig({ context: { memoryMaxChars: 10 } }), /context\.memoryMaxChars/)
 
-  const parsed = Config({ context: { mode: 'legacy', memoryEnabled: true, memoryMaxChars: 2000 } })
+  const parsed = Config({ context: { memoryEnabled: true, memoryMaxChars: 2000 } })
   const unwrap = (value) => (value !== null && typeof value === 'object' && typeof value.get === 'function' ? value.get() : value)
-  assert.equal(unwrap(parsed.context).mode, 'legacy')
   assert.equal(unwrap(parsed.context).memoryEnabled, true)
-  assert.throws(() => Config({ context: { mode: 'bad' } }))
+  assert.equal(unwrap(parsed.context).memoryMaxChars, 2000)
+  assert.throws(() => Config({ context: { maxChats: 0 } }))
 })
 
 test('RecentHistory uses true LRU eviction, persists to disk, and resolves delta & handler noise', async () => {
@@ -108,7 +106,6 @@ test('RecentHistory uses true LRU eviction, persists to disk, and resolves delta
     const sA4 = history.addUser(makeParsed('group:A', '1', 'current', { messageId: 'm8', time: 1700000007000 }))
 
     const delta = history.forTurn('group:A', sA4, {
-      mode: 'delta',
       isColdStart: false,
       lastInjectedSeq: sA1,
       bootstrapLimit: 10,
@@ -126,7 +123,6 @@ test('RecentHistory uses true LRU eviction, persists to disk, and resolves delta
 
     // When nothing unseen exists, delta omits history block completely.
     const emptyDelta = history.forTurn('group:A', sA4, {
-      mode: 'delta',
       isColdStart: false,
       lastInjectedSeq: sA3,
       deltaLimit: 10,
@@ -137,7 +133,6 @@ test('RecentHistory uses true LRU eviction, persists to disk, and resolves delta
       parsed: makeParsed('group:A', '1', 'current', { messageId: 'm8' }),
       history: emptyDelta.entries,
       isDelta: emptyDelta.isDelta,
-      contextMode: 'delta',
       reason: { kind: 'no_match' },
       timeZone: 'Asia/Shanghai',
       handoff: 'previous topic summary',
@@ -380,7 +375,6 @@ test('runtime preserves shared bot session across chats while rotating with hand
       scaffold: false,
       admins: ['999'],
       context: {
-        mode: 'delta',
         persistHistory: true,
         idleResetMinutes: 0,
         maxTurnsPerSession: 2,
