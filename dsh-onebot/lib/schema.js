@@ -63,12 +63,8 @@ export const Config = Schema.object({
     model: Schema.string().description('Model id for bot sessions; set together with provider.'),
     reasoningEffort: Schema.string().description('Reasoning effort for bot sessions.'),
     agentPreset: Schema.string().description('Agent preset for bot sessions. Changing this selects a new bot session.'),
-    timeoutMs: Schema.number().min(1000).max(3600000).step(1).description('Timeout for one fallback answer in milliseconds.'),
-    maxConcurrency: Schema.number().min(1).max(16).step(1).description('How many fallback requests may run at once.'),
-    cancelOnTimeout: Schema.boolean().description('Cancel the DSH turn when waiting for its reply times out.'),
     permissionPreset: Schema.union([Schema.string(), Schema.const(null)]).description('Permission preset enforced for bot sessions.'),
     approvalPolicy: Schema.union(['never', 'ask']).description('Approval policy applied to bot sessions.'),
-    fallbackErrorMessage: Schema.string().description('Text sent when the fallback session fails.'),
-    emptyReplyMessage: Schema.string().description('Text sent when the fallback session returns no text.'),
+    fallbackErrorMessage: Schema.string().description('Text sent when dispatching to the DSH session fails or a handler throws while LLM is disabled.'),
   }).description('DSH fallback session settings.').volatile(),
 })

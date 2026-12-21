@@ -115,13 +115,9 @@ onebot:
       model: ""
       reasoningEffort: ""
       agentPreset: ""
-      timeoutMs: 300000
-      maxConcurrency: 1
-      cancelOnTimeout: true
       permissionPreset: workspace-write
       approvalPolicy: never
       fallbackErrorMessage: "抱歉，处理这条消息时出错了，请稍后再试。"
-      emptyReplyMessage: "我暂时没有可回复的内容。"
 
   # Only created when onebot.config.onebot.mode is reverse. Use NodePort or
   # LoadBalancer only if an external OneBot implementation must reach the Pod.

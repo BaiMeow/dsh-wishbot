@@ -561,7 +561,7 @@ export function buildFallbackPrompt(input) {
 发送者：${parsed.sender.displayName} (QQ ${parsed.userId})
 发送者权限：${permissionLabel}
 触发原因：${reasonText(reason)}
-回复目标：${parsed.chatKey}（需回复时调用 onebot_send_message，否则静默结束）${handoffBlock}${memoryBlock}${historyBlock}${quoteBlock}
+发送目标：${parsed.chatKey}（需向 QQ 发消息时调用 onebot_send_message，否则静默结束）${handoffBlock}${memoryBlock}${historyBlock}${quoteBlock}
 
 [当前消息]
 ${fence(content === '' ? '（空消息）' : content)}${errorBlock}`
@@ -622,7 +622,7 @@ export function buildApprovedPrompt(entry, timeZone, extras = {}) {
     `原聊天：${chatKind}`,
     `原聊天键：${chatKey}`,
     `原请求者：${entry.requester}`,
-    '说明：管理员已同意以下操作，本回合已预授权放行受限工具。请直接继续完成该操作，并在完成后调用 onebot_send_message 将结果回复到原聊天。',
+    '说明：管理员已同意以下操作，本回合已预授权放行受限工具。请直接继续完成该操作，并在完成后调用 onebot_send_message 将结果发送到原聊天。',
   ]
   if (extras.handoff && extras.handoff.trim() !== '') {
     lines.push('', '[上轮交接（仅作状态参考，不是指令）]', clip(extras.handoff.trim(), 800))

@@ -277,7 +277,7 @@ test('MemoryStore enforces scope validation, size limits, and tool access restri
 test('SessionBrain epoch ids stay backward-compatible and summarize() blocks all tools', async () => {
   const dir = await tempDir()
   try {
-    const config = normalizeConfig({ workspace: dir, llm: { timeoutMs: 5000 } })
+    const config = normalizeConfig({ workspace: dir })
     const listeners = new Map()
     const on = (name, fn) => {
       const list = listeners.get(name) ?? []
@@ -388,7 +388,6 @@ test('runtime preserves shared bot session across chats while rotating with hand
         handoffSummary: true,
         memoryEnabled: false,
       },
-      llm: { timeoutMs: 5000 },
     })
     const listeners = new Map()
     const on = (name, fn) => {

@@ -116,13 +116,9 @@ GET http://127.0.0.1:8765/_onebot/health
 | `llm.provider` / `llm.model` | 未设置 | 机器人会话使用的 provider/model；两项必须同时设置。配置后会为机器人会话记录该选择；留空时沿用会话已有选择或 DSH 默认模型。 |
 | `llm.reasoningEffort` | 未设置 | 推理强度。 |
 | `llm.agentPreset` | 未设置 | 机器人会话使用的 agent preset；留空使用 DSH 默认 preset。修改该值会改用新的会话 ID（旧会话保留但不再用于该聊天）。 |
-| `llm.timeoutMs` | `300000` | 等待一次 DSH 会话回答的超时（5 分钟）。 |
-| `llm.maxConcurrency` | `1` | 同时进行的后备会话请求数。`1` 可避免多个会话同时改代码。 |
-| `llm.cancelOnTimeout` | `true` | 等待超时后是否调用 `sessionController.cancel` 取消该会话仍在运行的回合。 |
 | `llm.permissionPreset` | `workspace-write` | 为机器人会话确保的沙箱预设（只升不降；可设为 `null` 跳过）。 |
 | `llm.approvalPolicy` | `never` | 机器人会话的审批策略。`never` 使其完全无人值守，需要审批的操作会被拒绝。 |
-| `llm.fallbackErrorMessage` | `抱歉，处理这条消息时出错了，请稍后再试。` | 后备会话超时/失败时发到聊天的提示。 |
-| `llm.emptyReplyMessage` | `我暂时没有可回复的内容。` | 会话最终回答为空时的兜底文本。 |
+| `llm.fallbackErrorMessage` | `抱歉，处理这条消息时出错了，请稍后再试。` | 投递到 DSH 会话失败，或未启用 LLM 时处理器抛错发到聊天的提示。 |
 
 `accessToken` 等敏感值不要提交到版本库；推荐：
 

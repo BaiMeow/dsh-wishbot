@@ -277,13 +277,9 @@ export function normalizeConfig(input) {
       model,
       reasoningEffort: trimmed(llmRaw.reasoningEffort),
       agentPreset: trimmed(llmRaw.agentPreset),
-      timeoutMs: optionalInteger(llmRaw.timeoutMs, 300000, 'llm.timeoutMs', { min: 1000, max: 3600000 }),
-      maxConcurrency: optionalInteger(llmRaw.maxConcurrency, 1, 'llm.maxConcurrency', { min: 1, max: 16 }),
-      cancelOnTimeout: booleanValue(llmRaw.cancelOnTimeout, true, 'llm.cancelOnTimeout'),
       permissionPreset,
       approvalPolicy,
       fallbackErrorMessage: trimmed(llmRaw.fallbackErrorMessage) ?? '抱歉，处理这条消息时出错了，请稍后再试。',
-      emptyReplyMessage: trimmed(llmRaw.emptyReplyMessage) ?? '我暂时没有可回复的内容。',
     },
   }
 }

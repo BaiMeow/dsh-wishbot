@@ -44,7 +44,6 @@ test('config applies defaults, expands paths, and rejects inconsistent model con
     assert.equal(config.llm.approvalPolicy, 'never')
     assert.equal(config.quoteReply, false)
     assert.deepEqual(config.llm.allowedUsers, [])
-    assert.equal(config.llm.cancelOnTimeout, true)
     assert.deepEqual(config.onebot.allowedOrigins, [])
     assert.equal(chatAllowed([], 'group:3'), true)
     assert.equal(chatAllowed(['*'], 'group:3'), true)
@@ -72,7 +71,7 @@ test('native Config schema accepts the documented shape and rejects invalid enum
   const parsed = Config({
     workspace: 'C:/x',
     onebot: { mode: 'reverse', port: 8765 },
-    llm: { provider: 'p', model: 'm', permissionPreset: null, maxConcurrency: 2 },
+    llm: { provider: 'p', model: 'm', permissionPreset: null },
   })
   const unwrap = (value) => (value !== null && typeof value === 'object' && typeof value.get === 'function' ? value.get() : value)
   const onebot = unwrap(parsed.onebot)
@@ -309,12 +308,12 @@ test('fallback prompt keeps the current message once and omits static instructio
   assert.doesNotMatch(prompt, /如何接住这类消息/)
 })
 
-test('session brain creates a configured session, waits for the matching assistant message, and applies write policy', async () => {
+test('session brain creates a configured session and dispatches without waiting for a reply', async () => {
   const dir = await tempDir()
   try {
     const config = normalizeConfig({
       workspace: dir,
-      llm: { provider: 'test-provider', model: 'test-model', timeoutMs: 5000 },
+      llm: { provider: 'test-provider', model: 'test-model' },
     })
     const listeners = new Map()
     const calls = []
@@ -323,9 +322,6 @@ test('session brain creates a configured session, waits for the matching assista
       list.push(fn)
       listeners.set(name, list)
       return () => {}
-    }
-    const emit = (name, ...args) => {
-      for (const fn of [...(listeners.get(name) ?? [])]) fn(...args)
     }
     const services = new Map()
     const liveAgents = new Map()
@@ -339,23 +335,6 @@ test('session brain creates a configured session, waits for the matching assista
       },
       followup(message) {
         calls.push(['followup', message])
-        const turn = 1
-        emit('agent/inbox/claimed', { agent, message, turn })
-        queueMicrotask(() => {
-          emit('session/event', session, { type: 'turn/start', data: { turn }, seq: 1 })
-          emit('session/event', session, { type: 'user/message', data: message, seq: 2 })
-          emit('session/event', session, {
-            type: 'assistant/message',
-            data: { turn, step: 1, message: { role: 'assistant', content: [{ type: 'tool-call' }] } },
-            seq: 3,
-          })
-          emit('session/event', session, {
-            type: 'assistant/message',
-            data: { turn, step: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'final from session' }] } },
-            seq: 4,
-          })
-          emit('session/event', session, { type: 'turn/end', data: { turn, reason: { kind: 'completed' } }, seq: 5 })
-        })
       },
     }
     services.set('permissionPresets', {
@@ -373,7 +352,7 @@ test('session brain creates a configured session, waits for the matching assista
       get: (name) => services.get(name),
       agents: {
         get: (id) => liveAgents.get(id),
-        turnBoundaryOf: () => ({ lastTurn: 1 }),
+        turnBoundaryOf: () => ({ lastTurn: 0 }),
       },
       sessionController: {
         resolveAgent: async (id) => ({ error: { code: 'session/not-found', message: `missing ${id}` } }),
@@ -389,9 +368,9 @@ test('session brain creates a configured session, waits for the matching assista
     const brain = new SessionBrain({ ctx, config, logger: quietLogger })
     const sessionId = brain.sessionIdFor('group:1', '10000')
     assert.match(sessionId, /^onebot-[a-f0-9]{24}$/)
-    const result = await brain.ask({ sessionId, prompt: 'the prompt', title: 'QQ 群 1' })
-    assert.equal(result.text, 'final from session')
+    const result = await brain.dispatch({ sessionId, prompt: 'the prompt', title: 'QQ 群 1' })
     assert.equal(result.sessionId, sessionId)
+    assert.equal(typeof result.messageId, 'string')
     const createCall = calls.find(([name]) => name === 'create')
     assert.equal(createCall[1].cwd, dir)
     assert.equal(createCall[1].sessionId, sessionId)
@@ -402,6 +381,7 @@ test('session brain creates a configured session, waits for the matching assista
     assert.deepEqual(selection[1], { provider: 'test-provider', model: 'test-model' })
     const followup = calls.find(([name]) => name === 'followup')
     assert.equal(followup[1].content[0].text, 'the prompt')
+    assert.equal(followup[1].id, result.messageId)
     brain.dispose()
   } finally {
     await rm(dir, { recursive: true, force: true })
@@ -411,7 +391,7 @@ test('session brain creates a configured session, waits for the matching assista
 test('session brain registers an approval tool and gates state-changing tools for non-admin requests', async () => {
   const dir = await tempDir()
   try {
-    const config = normalizeConfig({ workspace: dir, llm: { timeoutMs: 5000 } })
+    const config = normalizeConfig({ workspace: dir })
     const listeners = new Map()
     const on = (name, fn) => {
       const list = listeners.get(name) ?? []
@@ -427,6 +407,7 @@ test('session brain registers an approval tool and gates state-changing tools fo
     const approvalCalls = []
     let registeredDefinition
     let guard
+    let turnDone
     const session = { id: 'onebot-approval-test', header: { cwd: dir } }
     const agent = {
       id: session.id,
@@ -454,28 +435,30 @@ test('session brain registers an approval tool and gates state-changing tools fo
           return () => {}
         },
       },
-      async followup(message) {
-        assert.equal(registeredDefinition?.name, ADMIN_APPROVAL_TOOL)
-        approvalCalls.push(['guard-write-before', guard({ name: 'write', agent })?.info?.code])
-        approvalCalls.push(['guard-read', guard({ name: 'read', agent })])
-        approvalCalls.push(['guard-get-action', guard({ name: 'onebot_call_action', args: { action: 'get_group_list' }, agent })])
-        approvalCalls.push(['guard-mutating-action', guard({ name: 'onebot_call_action', args: { action: 'delete_msg' }, agent })?.info?.code])
-        approvalCalls.push(['guard-schedule', guard({ name: 'onebot_schedule_create', agent })])
-        const result = await registeredDefinition.execute(
-          { summary: '修改 bot/handlers/example.mjs' },
-          { signal: new AbortController().signal },
-        )
-        approvalCalls.push(['tool-result', result])
-        approvalCalls.push(['guard-write-after', guard({ name: 'write', agent })])
-        emit('agent/inbox/claimed', { agent, message, turn: 1 })
-        emit('session/event', session, { type: 'turn/start', data: { turn: 1 }, seq: 1 })
-        emit('session/event', session, { type: 'user/message', data: message, seq: 2 })
-        emit('session/event', session, {
-          type: 'assistant/message',
-          data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'approved final' }] } },
-          seq: 3,
-        })
-        emit('session/event', session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } }, seq: 4 })
+      followup(message) {
+        turnDone = (async () => {
+          assert.equal(registeredDefinition?.name, ADMIN_APPROVAL_TOOL)
+          approvalCalls.push(['guard-write-before', guard({ name: 'write', agent })?.info?.code])
+          approvalCalls.push(['guard-read', guard({ name: 'read', agent })])
+          approvalCalls.push(['guard-get-action', guard({ name: 'onebot_call_action', args: { action: 'get_group_list' }, agent })])
+          approvalCalls.push(['guard-mutating-action', guard({ name: 'onebot_call_action', args: { action: 'delete_msg' }, agent })?.info?.code])
+          approvalCalls.push(['guard-schedule', guard({ name: 'onebot_schedule_create', agent })])
+          const result = await registeredDefinition.execute(
+            { summary: '修改 bot/handlers/example.mjs' },
+            { signal: new AbortController().signal },
+          )
+          approvalCalls.push(['tool-result', result])
+          approvalCalls.push(['guard-write-after', guard({ name: 'write', agent })])
+          emit('agent/inbox/claimed', { agent, message, turn: 1 })
+          emit('session/event', session, { type: 'turn/start', data: { turn: 1 }, seq: 1 })
+          emit('session/event', session, { type: 'user/message', data: message, seq: 2 })
+          emit('session/event', session, {
+            type: 'assistant/message',
+            data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'approved final' }] } },
+            seq: 3,
+          })
+          emit('session/event', session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } }, seq: 4 })
+        })()
       },
     }
     liveAgents.set(agent.id, agent)
@@ -489,7 +472,7 @@ test('session brain registers an approval tool and gates state-changing tools fo
       sessionController: {},
     }
     const brain = new SessionBrain({ ctx, config, logger: quietLogger })
-    const result = await brain.ask({
+    await brain.dispatch({
       sessionId: agent.id,
       prompt: 'do dangerous work',
       approvalContext: {
@@ -500,7 +483,7 @@ test('session brain registers an approval tool and gates state-changing tools fo
         },
       },
     })
-    assert.equal(result.text, 'approved final')
+    await turnDone
     assert.equal(approvalCalls.find(([name]) => name === 'guard-write-before')[1], 'ONEBOT_APPROVAL_REQUIRED')
     assert.equal(approvalCalls.find(([name]) => name === 'guard-read')[1], undefined)
     assert.equal(approvalCalls.find(([name]) => name === 'guard-get-action')[1], undefined)
@@ -525,51 +508,81 @@ test('session brain registers an approval tool and gates state-changing tools fo
   }
 })
 
-test('session brain cancels a timed-out DSH turn when cancelOnTimeout is enabled', async () => {
+test('session brain isolates per-turn approval context across queued dispatches', async () => {
   const dir = await tempDir()
   try {
-    const config = normalizeConfig({
-      workspace: dir,
-      llm: { timeoutMs: 1000, cancelOnTimeout: true },
-    })
-    config.llm.timeoutMs = 20
-    const calls = []
+    const config = normalizeConfig({ workspace: dir })
     const listeners = new Map()
-    const sessionId = 'onebot-timeout-test'
+    const on = (name, fn) => {
+      const list = listeners.get(name) ?? []
+      list.push(fn)
+      listeners.set(name, list)
+      return () => {}
+    }
+    const emit = (name, ...args) => {
+      for (const fn of [...(listeners.get(name) ?? [])]) fn(...args)
+    }
+    const inbox = []
+    let guard
+    const sessionId = 'onebot-queue-test'
     const session = { id: sessionId, header: { cwd: dir } }
     const agent = {
       id: sessionId,
       session,
       model: { current: () => undefined, select: () => {} },
-      followup: () => {},
+      ctx: {
+        tools: {
+          register: () => () => {},
+          guard: (fn) => { guard = fn; return () => {} },
+        },
+        effect: (cb) => { cb(); return () => {} },
+      },
+      followup: (message) => inbox.push(message),
     }
     const ctx = {
-      on: (name, fn) => {
-        const list = listeners.get(name) ?? []
-        list.push(fn)
-        listeners.set(name, list)
-        return () => {}
-      },
+      on,
       get: () => undefined,
       agents: {
         get: (id) => (id === sessionId ? agent : undefined),
         turnBoundaryOf: () => ({ lastTurn: 0 }),
       },
-      sessionController: {
-        resolveAgent: async () => ({ error: { code: 'session/not-found', message: 'missing' } }),
-        create: async () => ({ sessionId }),
-        cancel: (request) => {
-          calls.push(request)
-          return { accepted: true }
-        },
-      },
+      sessionController: {},
     }
     const brain = new SessionBrain({ ctx, config, logger: quietLogger })
-    await assert.rejects(
-      () => brain.ask({ sessionId, prompt: 'never answered', title: 'timeout test' }),
-      /等待 DSH 会话回复超时/,
-    )
-    assert.deepEqual(calls, [{ sessionId }])
+
+    // Dispatch turn 1 (admin) and turn 2 (non-admin) back-to-back without waiting.
+    await brain.dispatch({
+      sessionId,
+      prompt: 'admin task',
+      approvalContext: { isAdmin: true, approved: true },
+      requestContext: { chatKey: 'private:1' },
+    })
+    await brain.dispatch({
+      sessionId,
+      prompt: 'user task',
+      approvalContext: { isAdmin: false, approved: false },
+      requestContext: { chatKey: 'group:2' },
+    })
+    assert.equal(inbox.length, 2)
+
+    // Turn 1 starts: admin context must remain active, not overwritten by queued turn 2.
+    emit('agent/inbox/claimed', { agent, message: inbox[0], turn: 1 })
+    assert.equal(brain.getRequestContext(agent)?.chatKey, 'private:1')
+    assert.equal(guard({ name: 'write', agent }), undefined)
+
+    // Turn 1 ends, turn 2 is claimed: non-admin context takes effect.
+    emit('session/event', session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    assert.equal(brain.getRequestContext(agent), undefined)
+
+    emit('agent/inbox/claimed', { agent, message: inbox[1], turn: 2 })
+    assert.equal(brain.getRequestContext(agent)?.chatKey, 'group:2')
+    assert.equal(guard({ name: 'write', agent })?.info?.code, 'ONEBOT_APPROVAL_REQUIRED')
+
+    // Turn 2 ends: context is cleared.
+    emit('session/event', session, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+    assert.equal(brain.getRequestContext(agent), undefined)
+    assert.equal(guard({ name: 'write', agent }), undefined)
+
     brain.dispose()
   } finally {
     await rm(dir, { recursive: true, force: true })

@@ -183,23 +183,17 @@ test('OneBot tools support tool-based replies, silence, non-admin isolation, and
     activeContext = {
       chatKey: 'group:100',
       chat: { type: 'group', id: '100', key: 'group:100', groupId: '100' },
-      parsed: {
-        chat: { type: 'group', id: '100', key: 'group:100', groupId: '100' },
-        userId: '20001',
-        messageId: '42',
-        messageSeq: '7',
-      },
       isAdmin: false,
       approved: false,
-      replied: false,
     }
 
-    // Allowed to reply to triggering chat (group:100) without specifying chatKey
+    // Allowed to send to current chat (group:100) without specifying chatKey
     const sameChat = await byName.get(ONEBOT_SEND_MESSAGE_TOOL).execute({ text: '你好 `Alice`' }, {})
     assert.equal(sameChat.ok, true)
     assert.equal(sameChat.chatKey, 'group:100')
-    assert.equal(activeContext.replied, true)
     assert.equal(sent[0].content, '你好 Alice')
+    assert.equal(sent[0].options.quote, false)
+    assert.equal(sent[0].options.at, false)
 
     // Blocked from sending to another chat while non-admin unapproved
     const crossChat = await byName.get(ONEBOT_SEND_MESSAGE_TOOL).execute({ chatKey: 'group:200', text: 'hi' }, {})

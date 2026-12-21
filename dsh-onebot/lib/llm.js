@@ -1,11 +1,13 @@
 /**
- * Bridge between OneBot fallback requests and persistent DSH sessions.
+ * Bridge between OneBot events and persistent DSH sessions.
  *
  * Sessions are ordinary DSH sessions owned by the Session controller: they
  * survive plugin reloads, appear normally in the Workspace UI, and carry the
- * full agent toolchain (including file edits in the bot workspace). This module
- * only resolves/creates the session, ensures the configured write policy, sends
- * one user turn, and correlates its committed assistant answer.
+ * full agent toolchain (including file edits in the bot workspace). Incoming
+ * QQ messages, approved continuations, and scheduled tasks are dispatched to
+ * the session's native inbox without waiting for a "reply" or enforcing a
+ * reply timeout; whenever the Agent decides to message QQ, it calls
+ * `onebot_send_message` proactively.
  */
 
 import { createHash, randomUUID } from 'node:crypto'
@@ -53,40 +55,6 @@ const SAFE_TOOL_NAMES = new Set([
   'web_search',
 ])
 
-class Semaphore {
-  constructor(max) {
-    this.max = max
-    this.active = 0
-    this.queue = []
-  }
-
-  async acquire() {
-    if (this.active < this.max) {
-      this.active += 1
-      return
-    }
-    await new Promise((resolve) => this.queue.push(resolve))
-  }
-
-  release() {
-    this.active -= 1
-    this.#pump()
-  }
-
-  setMax(max) {
-    this.max = Math.max(1, max)
-    this.#pump()
-  }
-
-  #pump() {
-    while (this.active < this.max && this.queue.length > 0) {
-      this.active += 1
-      const next = this.queue.shift()
-      next()
-    }
-  }
-}
-
 function messageText(message) {
   return textOfContent(message?.content)
 }
@@ -124,13 +92,13 @@ export class SessionBrain {
     this.extraTools = extraTools
     this.hasGlobalTools = hasGlobalTools
     this.onSessionChars = typeof onSessionChars === 'function' ? onSessionChars : undefined
-    this.waiters = new Map()
+    this.summaryWaiters = new Map()
     this.ensuring = new Map()
-    this.gate = new Semaphore(config.llm.maxConcurrency)
     this.disposed = false
     this.warned = new Set()
     this.listeners = []
-    this.requestContexts = new Map()
+    this.activeContexts = new Map()
+    this.pendingContexts = new Map()
     this.approvalTools = new Map()
 
     this.listeners.push(
@@ -142,13 +110,11 @@ export class SessionBrain {
   }
 
   /**
-   * Apply changed settings without replacing the session bridge. The gate size
-   * and every later session lookup/configuration read from the new config.
+   * Apply changed settings without replacing the session bridge.
    * @param {any} nextConfig normalized config.
    */
   setConfig(nextConfig) {
     this.config = nextConfig
-    this.gate.setMax(nextConfig.llm.maxConcurrency)
   }
 
   /**
@@ -176,46 +142,72 @@ export class SessionBrain {
     this.logger.warn(message)
   }
 
+  #isTurnOpen(agent) {
+    try {
+      const boundary = this.ctx.agents.turnBoundaryOf?.(agent.session)
+      return typeof boundary?.openTurnStartSeq === 'number'
+    } catch {
+      return false
+    }
+  }
+
   /**
    * Read the active QQ message context for an Agent (if this turn was triggered by a QQ message).
    * @param {any} agent live DSH agent.
    */
   getRequestContext(agent) {
-    if (agent !== undefined && agent !== null) return this.requestContexts.get(agent)
-    if (this.requestContexts.size === 1) return this.requestContexts.values().next().value
+    if (agent !== undefined && agent !== null) return this.activeContexts.get(agent)?.context
+    if (this.activeContexts.size === 1) return this.activeContexts.values().next().value?.context
     return undefined
   }
 
   /**
-   * Send one turn to a DSH session and resolve when the turn completes.
-   * @param {{ sessionId: string, prompt: string, title?: string, approvalContext?: any, requestContext?: any }} request request to run.
-   * @returns {Promise<{ text: string, sessionId: string }>}
+   * Dispatch one prompt into a DSH session's native inbox without waiting for a
+   * reply or imposing a turn timeout. The Agent runs asynchronously and sends
+   * any QQ messages proactively via `onebot_send_message`.
+   * @param {{ sessionId: string, prompt: string, title?: string, approvalContext?: any, requestContext?: any }} request dispatch request.
+   * @returns {Promise<{ sessionId: string, messageId: string }>}
    */
-  async ask({ sessionId, prompt, title, approvalContext, requestContext }) {
-    await this.gate.acquire()
-    try {
-      if (this.disposed) throw new Error('onebot plugin was disposed')
-      const { agent, created } = await this.#ensureAgent(sessionId, title)
-      if (created) this.logger.info(`[onebot] created DSH session "${sessionId}" in ${this.config.workspace}`)
-      this.#ensureApprovalSupport(agent)
-      if (requestContext !== undefined || approvalContext !== undefined) {
-        const merged = requestContext ?? {}
-        if (approvalContext !== undefined) {
-          Object.assign(merged, approvalContext, { approved: approvalContext.approved === true })
-        }
-        this.requestContexts.set(agent, merged)
-      } else {
-        this.requestContexts.delete(agent)
+  async dispatch({ sessionId, prompt, title, approvalContext, requestContext }) {
+    if (this.disposed) throw new Error('onebot plugin was disposed')
+    const { agent, created } = await this.#ensureAgent(sessionId, title)
+    if (created) this.logger.info(`[onebot] created DSH session "${sessionId}" in ${this.config.workspace}`)
+    this.#ensureApprovalSupport(agent)
+
+    let merged
+    if (requestContext !== undefined || approvalContext !== undefined) {
+      merged = requestContext !== undefined ? { ...requestContext } : {}
+      if (approvalContext !== undefined) {
+        Object.assign(merged, approvalContext, { approved: approvalContext.approved === true })
       }
-      try {
-        const text = await this.#runTurn(agent, prompt)
-        return { text, sessionId }
-      } finally {
-        this.requestContexts.delete(agent)
-      }
-    } finally {
-      this.gate.release()
     }
+
+    const message = {
+      id: randomUUID(),
+      role: 'user',
+      content: [{ type: 'text', text: prompt }],
+      source: { kind: 'user' },
+    }
+
+    if (merged !== undefined) {
+      if (this.activeContexts.has(agent) || this.#isTurnOpen(agent)) {
+        this.pendingContexts.set(message.id, { agent, context: merged })
+      } else {
+        this.activeContexts.set(agent, { messageId: message.id, turn: undefined, context: merged })
+      }
+    }
+
+    try {
+      agent.followup(message)
+    } catch (error) {
+      this.pendingContexts.delete(message.id)
+      if (this.activeContexts.get(agent)?.messageId === message.id) {
+        this.activeContexts.delete(agent)
+      }
+      throw error
+    }
+
+    return { sessionId, messageId: message.id }
   }
 
   /**
@@ -225,35 +217,18 @@ export class SessionBrain {
    * @returns {Promise<string>}
    */
   async summarize({ sessionId, prompt, timeoutMs = 25000 }) {
-    await this.gate.acquire()
-    try {
-      if (this.disposed) throw new Error('onebot plugin was disposed')
-      const live = this.ctx.agents.get(sessionId)
-      if (live === undefined) {
-        const resolved = await this.ctx.sessionController?.resolveAgent?.(sessionId)
-        if (!(resolved !== null && typeof resolved === 'object' && 'agent' in resolved)) {
-          return ''
-        }
-        await this.#configureAgent(resolved.agent)
-        this.#ensureApprovalSupport(resolved.agent)
-        this.requestContexts.set(resolved.agent, { summaryOnly: true })
-        try {
-          return (await this.#runTurn(resolved.agent, prompt, timeoutMs)).trim()
-        } finally {
-          this.requestContexts.delete(resolved.agent)
-        }
+    if (this.disposed) throw new Error('onebot plugin was disposed')
+    let agent = this.ctx.agents.get(sessionId)
+    if (agent === undefined) {
+      const resolved = await this.ctx.sessionController?.resolveAgent?.(sessionId)
+      if (!(resolved !== null && typeof resolved === 'object' && 'agent' in resolved)) {
+        return ''
       }
-      await this.#configureAgent(live)
-      this.#ensureApprovalSupport(live)
-      this.requestContexts.set(live, { summaryOnly: true })
-      try {
-        return (await this.#runTurn(live, prompt, timeoutMs)).trim()
-      } finally {
-        this.requestContexts.delete(live)
-      }
-    } finally {
-      this.gate.release()
+      agent = resolved.agent
     }
+    await this.#configureAgent(agent)
+    this.#ensureApprovalSupport(agent)
+    return (await this.#runSummaryTurn(agent, prompt, timeoutMs)).trim()
   }
 
   async #ensureAgent(sessionId, title) {
@@ -379,7 +354,10 @@ export class SessionBrain {
   }
 
   #onAgentDisposed(agent) {
-    this.requestContexts.delete(agent)
+    this.activeContexts.delete(agent)
+    for (const [messageId, entry] of [...this.pendingContexts.entries()]) {
+      if (entry.agent === agent) this.pendingContexts.delete(messageId)
+    }
     const cleanup = this.approvalTools.get(agent)
     this.approvalTools.delete(agent)
     if (cleanup !== undefined) {
@@ -434,7 +412,7 @@ export class SessionBrain {
           if (brain.config?.approval?.mode === 'off') {
             return { approved: true, status: 'approved', detail: '当前已关闭非管理员审批限制。' }
           }
-          const context = brain.requestContexts.get(agent)
+          const context = brain.getRequestContext(agent)
           if (context === undefined) {
             return { approved: false, status: 'unavailable', detail: '当前没有活动的 QQ 消息上下文，无法请求管理员确认。' }
           }
@@ -479,7 +457,7 @@ export class SessionBrain {
       }
       removeGuard = tools.guard((exec) => {
         if (exec?.agent !== undefined && exec.agent !== agent) return undefined
-        const context = brain.requestContexts.get(agent)
+        const context = brain.getRequestContext(agent)
         if (context?.summaryOnly === true) {
           return {
             reason: '当前是会话轮转前的只读摘要回合，不允许调用任何工具，请直接输出简短的纯文本交接摘要。',
@@ -545,17 +523,32 @@ export class SessionBrain {
     }
   }
 
-  #waitersFor(sessionId) {
-    let set = this.waiters.get(sessionId)
+  #summaryWaitersFor(sessionId) {
+    let set = this.summaryWaiters.get(sessionId)
     if (set === undefined) {
       set = new Set()
-      this.waiters.set(sessionId, set)
+      this.summaryWaiters.set(sessionId, set)
     }
     return set
   }
 
   #onInboxClaimed(agent, message, turn) {
-    const set = this.waiters.get(agent.session.id)
+    const pending = this.pendingContexts.get(message.id)
+    if (pending !== undefined) {
+      this.pendingContexts.delete(message.id)
+      this.activeContexts.set(agent, { messageId: message.id, turn, context: pending.context })
+    } else {
+      const active = this.activeContexts.get(agent)
+      if (active !== undefined) {
+        if (active.messageId === message.id) {
+          active.turn = turn
+        } else if (active.turn !== turn) {
+          this.activeContexts.delete(agent)
+        }
+      }
+    }
+
+    const set = this.summaryWaiters.get(agent.session.id)
     if (set === undefined) return
     for (const waiter of set) {
       if (waiter.messageId === message.id) waiter.claimedTurn = turn
@@ -563,10 +556,16 @@ export class SessionBrain {
   }
 
   #onInboxDiscarded(agent, message) {
-    const set = this.waiters.get(agent.session.id)
+    this.pendingContexts.delete(message.id)
+    const active = this.activeContexts.get(agent)
+    if (active !== undefined && active.messageId === message.id && active.turn === undefined) {
+      this.activeContexts.delete(agent)
+    }
+
+    const set = this.summaryWaiters.get(agent.session.id)
     if (set === undefined) return
     for (const waiter of [...set]) {
-      if (waiter.messageId === message.id) this.#reject(waiter, new Error('DSH 会话丢弃了这条待处理消息'))
+      if (waiter.messageId === message.id) this.#rejectSummary(waiter, new Error('DSH 会话丢弃了这条待处理消息'))
     }
   }
 
@@ -577,7 +576,39 @@ export class SessionBrain {
         try { this.onSessionChars(session.id, chars) } catch {}
       }
     }
-    const set = this.waiters.get(session.id)
+
+    if (event.type === 'user/message' && event.data?.id !== undefined) {
+      const pending = this.pendingContexts.get(event.data.id)
+      if (pending !== undefined) {
+        this.pendingContexts.delete(event.data.id)
+        const agent = this.ctx.agents.get(session.id) ?? pending.agent
+        let turn
+        try {
+          turn = this.ctx.agents.turnBoundaryOf?.(session)?.lastTurn
+        } catch {
+          turn = undefined
+        }
+        if (agent !== undefined) {
+          this.activeContexts.set(agent, { messageId: event.data.id, turn, context: pending.context })
+        }
+      }
+    } else if (event.type === 'turn/end') {
+      const agent = this.ctx.agents.get(session.id)
+      if (agent !== undefined) {
+        const active = this.activeContexts.get(agent)
+        if (active !== undefined && (active.turn === undefined || active.turn === event.data?.turn)) {
+          this.activeContexts.delete(agent)
+        }
+      }
+      if (event.data?.reason?.kind === 'error') {
+        const set = this.summaryWaiters.get(session.id)
+        if (set === undefined || set.size === 0) {
+          this.logger.error(`[onebot] DSH session "${session.id}" turn ended with error: ${event.data.reason.error?.message ?? '未知模型错误'}`)
+        }
+      }
+    }
+
+    const set = this.summaryWaiters.get(session.id)
     if (set === undefined || set.size === 0) return
     for (const waiter of [...set]) {
       if (waiter.done) continue
@@ -604,44 +635,43 @@ export class SessionBrain {
         if (waiter.started) {
           if (waiter.turn !== undefined && event.data?.turn !== waiter.turn) continue
         } else if (waiter.claimedTurn === undefined || waiter.claimedTurn !== event.data?.turn) {
-          // A turn that ended without ever claiming our message is unrelated.
           continue
         } else {
-          this.#reject(waiter, new Error('DSH 会话没有进入模型步骤就结束了这个回合'))
+          this.#rejectSummary(waiter, new Error('DSH 会话没有进入模型步骤就结束了这个回合'))
           continue
         }
-        this.#resolve(waiter, { text: waiter.lastText, reason: event.data?.reason })
+        this.#resolveSummary(waiter, { text: waiter.lastText, reason: event.data?.reason })
       }
     }
   }
 
-  #cleanup(waiter) {
+  #cleanupSummary(waiter) {
     if (waiter.timer !== undefined) {
       clearTimeout(waiter.timer)
       waiter.timer = undefined
     }
-    const set = this.waiters.get(waiter.sessionId)
+    const set = this.summaryWaiters.get(waiter.sessionId)
     if (set !== undefined) {
       set.delete(waiter)
-      if (set.size === 0) this.waiters.delete(waiter.sessionId)
+      if (set.size === 0) this.summaryWaiters.delete(waiter.sessionId)
     }
   }
 
-  #resolve(waiter, result) {
+  #resolveSummary(waiter, result) {
     if (waiter.done) return
     waiter.done = true
-    this.#cleanup(waiter)
+    this.#cleanupSummary(waiter)
     waiter.resolve(result)
   }
 
-  #reject(waiter, error) {
+  #rejectSummary(waiter, error) {
     if (waiter.done) return
     waiter.done = true
-    this.#cleanup(waiter)
+    this.#cleanupSummary(waiter)
     waiter.reject(error)
   }
 
-  #runTurn(agent, prompt, timeoutOverrideMs) {
+  #runSummaryTurn(agent, prompt, timeoutMs) {
     if (this.disposed) return Promise.reject(new Error('onebot plugin was disposed'))
     if (this.ctx.agents.get(agent.id) !== agent) {
       return Promise.reject(new Error('DSH 会话已不在运行中'))
@@ -653,9 +683,12 @@ export class SessionBrain {
       content: [{ type: 'text', text: prompt }],
       source: { kind: 'user' },
     }
-    const timeoutMs = typeof timeoutOverrideMs === 'number' && timeoutOverrideMs > 0
-      ? timeoutOverrideMs
-      : this.config.llm.timeoutMs
+    const summaryContext = { summaryOnly: true }
+    if (this.activeContexts.has(agent) || this.#isTurnOpen(agent)) {
+      this.pendingContexts.set(message.id, { agent, context: summaryContext })
+    } else {
+      this.activeContexts.set(agent, { messageId: message.id, turn: undefined, context: summaryContext })
+    }
     return new Promise((resolve, reject) => {
       const waiter = {
         sessionId,
@@ -670,45 +703,34 @@ export class SessionBrain {
         reject,
       }
       waiter.timer = setTimeout(() => {
-        this.#reject(waiter, new Error(`等待 DSH 会话回复超时（${Math.round(timeoutMs / 1000)} 秒）`))
-        if (this.config.llm.cancelOnTimeout) this.#cancelTurn(sessionId)
+        this.#rejectSummary(waiter, new Error(`交接摘要回合超时（${Math.round(timeoutMs / 1000)} 秒）`))
       }, timeoutMs)
-      this.#waitersFor(sessionId).add(waiter)
+      this.#summaryWaitersFor(sessionId).add(waiter)
       try {
         agent.followup(message)
       } catch (error) {
-        this.#reject(waiter, error instanceof Error ? error : new Error(String(error)))
+        this.#rejectSummary(waiter, error instanceof Error ? error : new Error(String(error)))
       }
     }).then((result) => {
       const reason = result.reason
       if (reason?.kind === 'error') {
-        throw new Error(`DSH 会话回合失败：${reason.error?.message ?? '未知模型错误'}`)
+        throw new Error(`交接摘要回合失败：${reason.error?.message ?? '未知模型错误'}`)
       }
       if ((reason?.kind === 'aborted' || reason?.kind === 'interrupted') && result.text.trim() === '') {
-        throw new Error(`DSH 会话回合被中止 (${reason.kind})`)
+        throw new Error(`交接摘要回合被中止 (${reason.kind})`)
       }
       return result.text
+    }).finally(() => {
+      this.pendingContexts.delete(message.id)
+      if (this.activeContexts.get(agent)?.messageId === message.id) {
+        this.activeContexts.delete(agent)
+      }
     })
   }
 
-  #cancelTurn(sessionId) {
-    const controller = this.ctx.sessionController
-    if (typeof controller?.cancel !== 'function') return
-    try {
-      const result = controller.cancel({ sessionId })
-      if (result !== null && typeof result === 'object' && typeof result.then === 'function') {
-        result.catch((error) => {
-          this.logger.warn(`[onebot] could not cancel timed-out session "${sessionId}": ${error?.message ?? error}`)
-        })
-      }
-    } catch (error) {
-      this.logger.warn(`[onebot] could not cancel timed-out session "${sessionId}": ${error?.message ?? error}`)
-    }
-  }
-
   /**
-   * Reject pending chat requests on plugin teardown. Running agent turns are
-   * left to the Session controller so they can still finish and persist.
+   * Clean up listeners and pending state on plugin teardown. Running agent turns
+   * are left to the Session controller so they can still finish and persist.
    * @param {Error} reason teardown reason.
    */
   dispose(reason = new Error('onebot plugin was disposed')) {
@@ -717,14 +739,15 @@ export class SessionBrain {
     for (const dispose of this.listeners.splice(0)) {
       if (typeof dispose === 'function') dispose()
     }
-    for (const set of [...this.waiters.values()]) {
-      for (const waiter of [...set]) this.#reject(waiter, reason)
+    for (const set of [...this.summaryWaiters.values()]) {
+      for (const waiter of [...set]) this.#rejectSummary(waiter, reason)
     }
-    this.waiters.clear()
+    this.summaryWaiters.clear()
     for (const cleanup of [...this.approvalTools.values()]) {
       try { cleanup() } catch {}
     }
     this.approvalTools.clear()
-    this.requestContexts.clear()
+    this.activeContexts.clear()
+    this.pendingContexts.clear()
   }
 }

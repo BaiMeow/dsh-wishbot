@@ -113,11 +113,11 @@ export function createOneBotTools({
 }) {
   const sendMessageTool = defineTool({
     name: ONEBOT_SEND_MESSAGE_TOOL,
-    description: 'Send a message to a QQ private chat or group via OneBot v11. Your normal assistant text output is NOT delivered to QQ; call this tool whenever you want to reply to a QQ user or proactively push a message (e.g. from a scheduled task). If an incoming group message does not need a response, simply do not call this tool. QQ does not render Markdown: write concise plain text without code fences or backticks, using short conversational sentences and avoiding long or complex clauses.',
+    description: 'Send a proactive message to a QQ private chat or group via OneBot v11. Your normal assistant text output is NOT delivered to QQ; call this tool whenever you want to send a message to QQ (or skip calling it to stay silent). QQ does not render Markdown: write concise plain text without code fences or backticks, using short conversational sentences and avoiding long or complex clauses.',
     parameters: {
       chatKey: {
         type: 'string',
-        description: 'Target chat key in the form "group:<id>" or "private:<id>". Optional when replying to an incoming QQ message (defaults to that message\'s chat); required for autonomous or scheduled turns.',
+        description: 'Target chat key in the form "group:<id>" or "private:<id>". Optional when inside a chat-triggered turn (defaults to that chat); required otherwise.',
       },
       text: {
         type: 'string',
@@ -135,17 +135,9 @@ export function createOneBotTools({
           additionalProperties: true,
         },
       },
-      mentionSender: {
-        type: 'boolean',
-        description: 'In group replies, whether to @-mention the triggering sender. Defaults to the bot\'s mentionInGroup setting when replying to the triggering group chat.',
-      },
-      quote: {
-        type: 'boolean',
-        description: 'In group replies, whether to quote the triggering message. Defaults to the bot\'s quoteReply setting when replying to the triggering group chat.',
-      },
       at: {
         type: 'string',
-        description: 'Optional explicit QQ user ID to @-mention at the start of a group message (useful for scheduled reminders).',
+        description: 'Optional QQ user ID to @-mention at the start of a group message.',
       },
     },
     output: {
@@ -186,7 +178,7 @@ export function createOneBotTools({
         return {
           ok: false,
           chatKey: targetChat.key,
-          error: '非管理员消息在获得管理员审批前只能回复当前聊天，不能向其他聊天发送消息。请先调用 onebot_admin_approval。',
+          error: '非管理员消息在获得管理员审批前只能向当前聊天发送消息，不能向其他聊天发送消息。请先调用 onebot_admin_approval。',
         }
       }
       if (!isTargetAllowed(config, targetChat.key)) {
@@ -203,37 +195,15 @@ export function createOneBotTools({
         return { ok: false, chatKey: targetChat.key, error: '必须提供非空的 text 或 segments。' }
       }
 
-      const isTriggeringChat = context !== undefined && context.chatKey === targetChat.key
       const explicitAt = typeof args?.at === 'string' && args.at.trim() !== '' ? args.at.trim() : undefined
-
       const recordSource = typeof context?.source === 'string' && context.source !== '' ? context.source : 'llm'
-      let chatForSend = targetChat
-      let sendOptions = { record: true, source: recordSource }
-      if (isTriggeringChat && context.parsed !== undefined) {
-        const parsed = context.parsed
-        chatForSend = {
-          ...parsed.chat,
-          userId: explicitAt ?? parsed.userId,
-        }
-        sendOptions = {
-          record: true,
-          source: recordSource,
-          quote: typeof args?.quote === 'boolean' ? args.quote : config.quoteReply,
-          at: explicitAt !== undefined
-            ? true
-            : (typeof args?.mentionSender === 'boolean' ? args.mentionSender : config.mentionInGroup),
-          replyTo: parsed.messageId,
-          replySeq: parsed.messageSeq,
-        }
-      } else if (explicitAt !== undefined && targetChat.type === 'group') {
-        chatForSend = { ...targetChat, userId: explicitAt }
-        sendOptions = { record: true, source: recordSource, at: true, quote: false }
-      }
+      const useAt = explicitAt !== undefined && targetChat.type === 'group'
+      const chatForSend = useAt ? { ...targetChat, userId: explicitAt } : targetChat
+      const sendOptions = { record: true, source: recordSource, at: useAt, quote: false }
 
       const content = hasSegments ? args.segments : cleanedText
       try {
         const responses = await sendRaw(chatForSend, content, context?.connection, sendOptions)
-        if (context !== undefined && isTriggeringChat) context.replied = true
         const messageIds = (responses ?? [])
           .map((item) => (item?.message_id !== undefined && item?.message_id !== null ? String(item.message_id) : undefined))
           .filter(Boolean)

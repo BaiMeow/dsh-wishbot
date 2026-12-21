@@ -181,7 +181,6 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
           allowedChats: config.llm.allowedChats,
           allowedUsers: config.llm.allowedUsers,
           sessionMode: config.sessionMode,
-          concurrency: config.llm.maxConcurrency,
         },
         schedules: scheduler.summary(),
         context: {
@@ -626,13 +625,11 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
       chat: parsed.chat,
       chatKey: parsed.chatKey,
       connection,
-      parsed,
-      replied: false,
       source: 'llm',
     }
 
     try {
-      await brain.ask({
+      await brain.dispatch({
         sessionId,
         prompt,
         title: chatTitleFor(parsed),
@@ -640,14 +637,14 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
         requestContext,
       })
       turn.commit(prompt.length)
-      debug(`[onebot] LLM turn completed for ${parsed.chatKey} (replied=${requestContext.replied}, delta=${historyResult.isDelta}, entries=${historyResult.entries.length})`)
+      debug(`[onebot] dispatched message to DSH session ${sessionId} for ${parsed.chatKey} (delta=${historyResult.isDelta}, entries=${historyResult.entries.length})`)
     } catch (error) {
       noteError('llm-fallback', error)
-      logger.error(`[onebot] LLM fallback failed for ${parsed.chatKey}: ${error?.stack ?? error}`)
-      const shouldNotifyError = !requestContext.replied && (parsed.chat.type === 'private' || parsed.atMe)
+      logger.error(`[onebot] LLM dispatch failed for ${parsed.chatKey}: ${error?.stack ?? error}`)
+      const shouldNotifyError = parsed.chat.type === 'private' || parsed.atMe
       if (shouldNotifyError) {
         try {
-          await sendRaw(parsed.chat, config.llm.fallbackErrorMessage, connection, replyOptions(parsed))
+          await sendRaw(parsed.chat, config.llm.fallbackErrorMessage, connection, { record: false })
         } catch (sendError) {
           logger.error(`[onebot] could not send the fallback error message: ${sendError?.stack ?? sendError}`)
         }
@@ -675,13 +672,11 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
         chat: entry.chat,
         chatKey,
         connection: entry.connection,
-        parsed: entry.payload?.parsed,
-        replied: false,
         source: 'approval',
       }
       logger.info(`[onebot] resuming approved request #${entry.code} in session ${turn.sessionId}`)
       try {
-        await brain.ask({
+        await brain.dispatch({
           sessionId: turn.sessionId,
           prompt,
           title,
@@ -691,12 +686,10 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
         turn.commit(prompt.length)
       } catch (error) {
         noteError('approval-resume', error)
-        logger.error(`[onebot] approved continuation failed for #${entry.code}: ${error?.stack ?? error}`)
-        if (!requestContext.replied) {
-          try {
-            await sendRaw(entry.chat, `管理员已同意 #${entry.code}，但继续执行时出错了，请稍后再试。`, entry.connection, { record: false })
-          } catch {}
-        }
+        logger.error(`[onebot] approved continuation dispatch failed for #${entry.code}: ${error?.stack ?? error}`)
+        try {
+          await sendRaw(entry.chat, `管理员已同意 #${entry.code}，但继续执行时出错了，请稍后再试。`, entry.connection, { record: false })
+        } catch {}
       }
     })
   }
@@ -711,8 +704,8 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
       sessionToBase.set(sessionId, baseSessionId)
       const prompt = buildSchedulePrompt(task, config.timeZone)
       const charsBefore = meta.approxChars
-      logger.info(`[onebot] running scheduled task "${task.name}" (#${task.id}) in session ${sessionId}`)
-      await brain.ask({
+      logger.info(`[onebot] dispatching scheduled task "${task.name}" (#${task.id}) to session ${sessionId}`)
+      await brain.dispatch({
         sessionId,
         prompt,
         title: task.chatKey ? `定时任务 ${task.name}` : `OneBot 定时任务`,

@@ -102,8 +102,7 @@ async function createForwardHarness({ quoteReply, admins = [], allowedChats = []
       }),
       llm: ref({
         enabled: false, allowedChats: [], allowedUsers: [], provider: '', model: '', reasoningEffort: '',
-        agentPreset: '', timeoutMs: 300000, maxConcurrency: 1, cancelOnTimeout: true,
-        permissionPreset: 'workspace-write', approvalPolicy: 'never', fallbackErrorMessage: 'err', emptyReplyMessage: 'empty',
+        agentPreset: '', permissionPreset: 'workspace-write', approvalPolicy: 'never', fallbackErrorMessage: 'err',
       }),
     }
     const logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} }

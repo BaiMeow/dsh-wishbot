@@ -83,13 +83,9 @@ test('apply() applies volatile config changes live and restarts only for structu
     model: '',
     reasoningEffort: '',
     agentPreset: '',
-    timeoutMs: 300000,
-    maxConcurrency: 1,
-    cancelOnTimeout: true,
     permissionPreset: 'workspace-write',
     approvalPolicy: 'never',
     fallbackErrorMessage: 'err',
-    emptyReplyMessage: 'empty',
   })
   const allowedChats = ref([])
   const rawConfig = {
