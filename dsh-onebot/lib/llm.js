@@ -14,6 +14,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { textOfContent } from './onebot.js'
 import {
+  ONEBOT_ATTENTION_TOOL,
   ONEBOT_CALL_ACTION_TOOL,
   ONEBOT_EVENT_CANCEL_TOOL,
   ONEBOT_EVENT_EMIT_TOOL,
@@ -480,6 +481,7 @@ export class SessionBrain {
             || exec?.name === ONEBOT_SCHEDULE_TOGGLE_TOOL
             || exec?.name === ONEBOT_EVENT_EMIT_TOOL
             || exec?.name === ONEBOT_EVENT_CANCEL_TOOL
+            || exec?.name === ONEBOT_ATTENTION_TOOL
           ) {
             return undefined
           }

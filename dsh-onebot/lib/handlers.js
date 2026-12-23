@@ -51,12 +51,13 @@ function moduleSetup(mod) {
 
 export class HandlerEngine {
   /**
-   * @param {{ handlersDir: string, logger: { info: Function, warn: Function, error: Function }, createSetupApi?: (file: string) => any }} options engine options.
+   * @param {{ handlersDir: string, logger: { info: Function, warn: Function, error: Function }, createSetupApi?: (file: string, registerCleanup: (fn: Function) => void) => any, onReloadError?: (errors: any[]) => void }} options engine options.
    */
-  constructor({ handlersDir, logger, createSetupApi }) {
+  constructor({ handlersDir, logger, createSetupApi, onReloadError }) {
     this.handlersDir = handlersDir
     this.logger = logger
     this.createSetupApi = typeof createSetupApi === 'function' ? createSetupApi : undefined
+    this.onReloadError = typeof onReloadError === 'function' ? onReloadError : undefined
     this.loading = undefined
     this.generation = 0
     this.cache = new Map()
@@ -82,7 +83,15 @@ export class HandlerEngine {
         if (this.watchDebounce !== undefined) clearTimeout(this.watchDebounce)
         this.watchDebounce = setTimeout(() => {
           this.watchDebounce = undefined
-          void this.load().catch((error) => {
+          void this.load().then((snapshot) => {
+            if (snapshot.errors.length > 0 && this.onReloadError !== undefined) {
+              try {
+                this.onReloadError(snapshot.errors)
+              } catch (error) {
+                this.logger.warn(`[onebot] onReloadError callback failed: ${error?.message ?? error}`)
+              }
+            }
+          }).catch((error) => {
             this.logger.warn(`[onebot] handler hot-reload scan failed: ${error?.message ?? error}`)
           })
         }, 80)
@@ -205,10 +214,14 @@ export class HandlerEngine {
     const modDispose = moduleDisposer(mod)
     const setupFn = moduleSetup(mod)
     let setupCleanup
+    const trackedCleanups = []
+    const registerCleanup = (fn) => {
+      if (typeof fn === 'function') trackedCleanups.push(fn)
+    }
 
     if (setupFn !== undefined) {
       try {
-        const api = this.createSetupApi ? this.createSetupApi(file) : undefined
+        const api = this.createSetupApi ? this.createSetupApi(file, registerCleanup) : undefined
         const returned = await setupFn(api)
         if (typeof returned === 'function') setupCleanup = returned
       } catch (error) {
@@ -220,8 +233,11 @@ export class HandlerEngine {
       }
     }
 
-    const dispose = (setupCleanup !== undefined || modDispose !== undefined)
+    const dispose = (setupCleanup !== undefined || modDispose !== undefined || trackedCleanups.length > 0)
       ? async () => {
+        for (const fn of trackedCleanups.splice(0).reverse()) {
+          try { await fn() } catch {}
+        }
         if (typeof setupCleanup === 'function') await setupCleanup()
         if (typeof modDispose === 'function') await modDispose()
       }

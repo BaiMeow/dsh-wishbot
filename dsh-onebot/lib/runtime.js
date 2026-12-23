@@ -7,8 +7,10 @@
  * settings are applied in place with updateConfig().
  */
 
+import { createHash } from 'node:crypto'
 import path from 'node:path'
 import { ApprovalQueue } from './approval.js'
+import { PhoneCheckManager } from './attention.js'
 import { chatAllowed, userAllowed } from './config.js'
 import { ContextManager, MemoryStore } from './context.js'
 import { WakeEventManager } from './events.js'
@@ -16,7 +18,7 @@ import { HandlerEngine, serializeError } from './handlers.js'
 import { SessionBrain } from './llm.js'
 import { normalizeSegments, oneBotId, parseIncomingEvent, segmentToDisplay, splitText } from './onebot.js'
 import { RecentHistory, buildApprovedPrompt, buildFallbackPrompt, buildHandoffPrompt, buildWakeEventPrompt } from './prompt.js'
-import { ScheduleManager } from './scheduler.js'
+import { ScheduleManager, nextCronTime, parseCronExpression } from './scheduler.js'
 import { JsonState } from './state.js'
 import { createOneBotTools } from './tools.js'
 import { OneBotTransport } from './transport.js'
@@ -82,6 +84,51 @@ function outgoingText(content) {
     .join('')
 }
 
+function oneBotEventPath(event) {
+  const postType = typeof event?.post_type === 'string' ? event.post_type : ''
+  if (postType === 'notice') {
+    const noticeType = typeof event.notice_type === 'string' ? event.notice_type : ''
+    const subType = typeof event.sub_type === 'string' ? event.sub_type : ''
+    return [postType, noticeType, subType].filter(Boolean)
+  }
+  if (postType === 'request') {
+    const requestType = typeof event.request_type === 'string' ? event.request_type : ''
+    const subType = typeof event.sub_type === 'string' ? event.sub_type : ''
+    return [postType, requestType, subType].filter(Boolean)
+  }
+  if (postType === 'message') {
+    const messageType = typeof event.message_type === 'string' ? event.message_type : ''
+    return [postType, messageType].filter(Boolean)
+  }
+  return postType ? [postType] : []
+}
+
+function matchesOneBotFilter(event, filter) {
+  if (filter === undefined || filter === null || filter === '*') return true
+  if (typeof filter === 'function') return Boolean(filter(event))
+  if (typeof filter !== 'string') return false
+  const target = filter.trim()
+  if (target === '' || target === '*') return true
+  const parts = oneBotEventPath(event)
+  for (let i = 1; i <= parts.length; i += 1) {
+    if (parts.slice(0, i).join('.') === target) return true
+  }
+  return false
+}
+
+function describeOneBotNonMessage(event) {
+  const parts = oneBotEventPath(event)
+  const kind = parts.join('.') || 'unknown'
+  const groupPart = event.group_id !== undefined && event.group_id !== null ? `群 ${event.group_id}` : ''
+  const userPart = event.user_id !== undefined && event.user_id !== null ? `用户 ${event.user_id}` : ''
+  const who = [groupPart, userPart].filter(Boolean).join(' ')
+  if (event.post_type === 'request') {
+    const comment = typeof event.comment === 'string' && event.comment.trim() !== '' ? `，附加信息：${event.comment.trim()}` : ''
+    return `收到 OneBot 请求事件 (${kind})${who ? `：${who}` : ''}${comment}。请自主判断是否处理、通知管理员或忽略。`
+  }
+  return `收到 OneBot 通知事件 (${kind})${who ? `：${who}` : ''}。请结合上下文自主判断是否需要回应或静默忽略。`
+}
+
 /**
  * Create one runtime; call start() to prepare the workspace and begin serving.
  * @param {{ ctx: any, config: any, logger: any }} options runtime inputs.
@@ -138,7 +185,55 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
   const engine = new HandlerEngine({
     handlersDir: config.handlersDir,
     logger,
-    createSetupApi: (file) => createSetupApi(file),
+    createSetupApi: (file, registerCleanup) => createSetupApi(file, registerCleanup),
+    onReloadError: (errors) => {
+      if (disposed || !config.llm.enabled || !config.events.selfHealHandlers) return
+      const lines = errors.map((e) => `${path.basename(e.file)}: ${e.message}`)
+      const summary = lines.join('\n')
+      const hash = createHash('sha256').update(summary).digest('hex').slice(0, 12)
+      void wakeEvents.emit({
+        type: 'system.handler_error',
+        name: '处理器热重载异常',
+        source: 'system',
+        dedupeKey: `handler-error:${hash}`,
+        prompt: `检测到 bot/handlers/ 热重载出现以下加载或 setup() 错误，请检查并修复对应文件，修复后可调用 onebot_status 确认恢复正常：\n${summary}`,
+        payload: {
+          errors: errors.map((e) => ({ file: path.basename(e.file), message: e.message })),
+        },
+      }).catch((error) => {
+        logger.warn(`[onebot] failed to emit self-heal event: ${error?.message ?? error}`)
+      })
+    },
+  })
+  const onebotListeners = new Set()
+  const attention = new PhoneCheckManager({
+    getConfig: () => config,
+    logger,
+    onCheck: ({ reason, groups }) => {
+      if (disposed || !config.llm.enabled || groups.length === 0) return
+      const single = groups.length === 1 ? groups[0] : undefined
+      const totalUnread = groups.reduce((sum, g) => sum + g.unreadCount, 0)
+      const intro = reason === 'check_in'
+        ? '你按自己刚定的回看计划拿起手机看了一眼 QQ'
+        : '你忙完手头的事，按自己的节奏随手拿起手机看了一眼 QQ'
+      const summary = single
+        ? `${single.chatKey} 有 ${single.unreadCount} 条未读消息`
+        : `${groups.length} 个群共有 ${totalUnread} 条未读消息`
+      const prompt = `${intro}（${summary}，下方只展示了各群最近的几条消息，不需要爬楼；如对某个话题感兴趣想看更早记录可调 onebot_get_history）。有想插话或能帮上忙的，用 onebot_send_message 发到对应 chatKey；有值得记的用 onebot_memory_write；都不需要回就直接结束继续做自己的事。如果想等几分钟再看回复，可调 onebot_attention(action="check_in", delayMinutes=...)；如果某个群太吵，可调 onebot_attention(action="mute", chatKey=...)。`
+      const dedupeSuffix = groups.map((g) => `${g.chatKey}:${g.latestSeq ?? g.unreadCount}`).join(',')
+      return wakeEvents.emit({
+        type: 'chat.phone_check',
+        name: reason === 'check_in' ? '回看手机' : '随手看一眼手机',
+        source: 'attention',
+        chatKey: single?.chatKey,
+        dedupeKey: `phone-check:${dedupeSuffix}`,
+        prompt,
+        payload: {
+          reason,
+          unreadGroups: groups,
+        },
+      }).then(() => undefined)
+    },
   })
   let globalToolsActive = false
   const globalToolDisposers = []
@@ -149,7 +244,10 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     getHistory: () => history,
     getScheduler: () => scheduler,
     getEvents: () => wakeEvents,
+    getAttention: () => attention,
     getMemory: () => memoryStore,
+    getHandlersSummary: () => engine.summary(),
+    getLastError: () => lastError,
     getRequestContext: (agent) => brain.getRequestContext(agent),
     sendRaw: (chat, content, connection, options) => sendRaw(chat, content, connection, options),
   })
@@ -209,6 +307,7 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
         },
         schedules: scheduler.summary(),
         events: wakeEvents.summary(),
+        attention: attention.summary(),
         context: {
           persistHistory: config.context.persistHistory,
           cachedChats: history.byChat.size,
@@ -325,44 +424,55 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     return { blocks, delivered }
   }
 
-  async function prepareSessionTurn(chatKey, selfId, currentSeq, parsed, connection) {
-    const baseSessionId = brain.sessionIdFor(chatKey, selfId, 0)
+  async function prepareSessionTurn(chatKey, selfId, currentSeq, parsed, connection, options = {}) {
+    const { overrideSessionId, includeHistory = true, historyCap } = options
+    const baseSessionId = overrideSessionId || brain.sessionIdFor(chatKey, selfId, 0)
     const now = Date.now()
     let meta = contextManager.get(baseSessionId)
-    const rotation = contextManager.shouldRotate(baseSessionId, now, config.context)
-    if (rotation.rotate) {
-      const oldSessionId = brain.sessionIdFor(chatKey, selfId, meta.epoch)
-      let handoffSummary = ''
-      if (config.context.handoffSummary && meta.turnCount > 0) {
-        try {
-          handoffSummary = await brain.summarize({
-            sessionId: oldSessionId,
-            prompt: buildHandoffPrompt(config.timeZone),
-            timeoutMs: HANDOFF_TIMEOUT_MS,
-          })
-        } catch (error) {
-          logger.warn(`[onebot] handoff summary skipped before rotating "${oldSessionId}": ${error?.message ?? error}`)
+    if (!overrideSessionId) {
+      const rotation = contextManager.shouldRotate(baseSessionId, now, config.context)
+      if (rotation.rotate) {
+        const oldSessionId = brain.sessionIdFor(chatKey, selfId, meta.epoch)
+        let handoffSummary = ''
+        if (config.context.handoffSummary && meta.turnCount > 0) {
+          try {
+            handoffSummary = await brain.summarize({
+              sessionId: oldSessionId,
+              prompt: buildHandoffPrompt(config.timeZone),
+              timeoutMs: HANDOFF_TIMEOUT_MS,
+            })
+          } catch (error) {
+            logger.warn(`[onebot] handoff summary skipped before rotating "${oldSessionId}": ${error?.message ?? error}`)
+          }
         }
+        meta = contextManager.rotate(baseSessionId, { handoffSummary, now })
+        logger.info(`[onebot] rotated session for ${chatKey} to epoch ${meta.epoch} (reason=${rotation.reason}, handoff=${handoffSummary ? 'yes' : 'no'})`)
       }
-      meta = contextManager.rotate(baseSessionId, { handoffSummary, now })
-      logger.info(`[onebot] rotated session for ${chatKey} to epoch ${meta.epoch} (reason=${rotation.reason}, handoff=${handoffSummary ? 'yes' : 'no'})`)
     }
-    const sessionId = brain.sessionIdFor(chatKey, selfId, meta.epoch)
+    const sessionId = overrideSessionId || brain.sessionIdFor(chatKey, selfId, meta.epoch)
     sessionToBase.set(sessionId, baseSessionId)
     const isColdStart = meta.turnCount === 0
-    const lastInjectedSeq = contextManager.getCursor(baseSessionId, chatKey)
-    const historyResult = history.forTurn(chatKey, currentSeq, {
-      isColdStart,
-      lastInjectedSeq,
-      bootstrapLimit: config.context.bootstrapMessages,
-      deltaLimit: config.context.deltaMessages,
-      filterHandlerNoise: config.context.filterHandlerNoise,
-    })
+    const lastInjectedSeq = includeHistory ? contextManager.getCursor(baseSessionId, chatKey) : 0
+    const bootstrapLimit = typeof historyCap === 'number'
+      ? Math.min(config.context.bootstrapMessages, historyCap)
+      : config.context.bootstrapMessages
+    const deltaLimit = typeof historyCap === 'number'
+      ? Math.min(config.context.deltaMessages, historyCap)
+      : config.context.deltaMessages
+    const historyResult = includeHistory
+      ? history.forTurn(chatKey, currentSeq, {
+        isColdStart,
+        lastInjectedSeq,
+        bootstrapLimit,
+        deltaLimit,
+        filterHandlerNoise: config.context.filterHandlerNoise,
+      })
+      : { entries: [], omittedCount: 0, isDelta: false }
     const handoff = contextManager.pendingHandoff(baseSessionId)
-    const memory = await loadMemoryBlocks(baseSessionId, chatKey, isColdStart)
-    const quote = await resolveQuote(parsed, historyResult.entries, connection)
+    const memory = await loadMemoryBlocks(baseSessionId, includeHistory ? chatKey : undefined, isColdStart)
+    const quote = parsed ? await resolveQuote(parsed, historyResult.entries, connection) : undefined
     const charsBefore = meta.approxChars
-    const latestCursorSeq = currentSeq ?? history.lastSeq(chatKey)
+    const latestCursorSeq = includeHistory ? (currentSeq ?? history.lastSeq(chatKey)) : 0
     return {
       baseSessionId,
       sessionId,
@@ -371,7 +481,7 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
       memoryBlocks: memory.blocks,
       quote,
       commit(promptLength = 0) {
-        if (latestCursorSeq > 0) contextManager.advanceCursor(baseSessionId, chatKey, latestCursorSeq)
+        if (includeHistory && latestCursorSeq > 0) contextManager.advanceCursor(baseSessionId, chatKey, latestCursorSeq)
         if (handoff) contextManager.markHandoffInjected(baseSessionId)
         for (const item of memory.delivered) {
           contextManager.markMemoryInjected(baseSessionId, item.scopeKey, item.hash)
@@ -390,7 +500,10 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
         ? { group_id: oneBotId(chat.groupId ?? chat.id), message: content }
         : { user_id: oneBotId(chat.userId ?? chat.id), message: content }
       const data = await transport.request(action, params, { connection })
-      if (record) history.addBot(chat.key, outgoingText(content), Date.now(), { messageId: firstMessageId(data), source, handlerName })
+      if (record) {
+        history.addBot(chat.key, outgoingText(content), Date.now(), { messageId: firstMessageId(data), source, handlerName })
+        if (chat.type === 'group') attention.markRead(chat.key)
+      }
       return [data]
     }
     if (typeof content !== 'string') throw new TypeError('reply content must be a string or a non-empty OneBot segment array')
@@ -438,7 +551,10 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
         }
       }
     }
-    if (record) history.addBot(chat.key, content, Date.now(), { messageId: firstMessageId(results[0]), source, handlerName })
+    if (record) {
+      history.addBot(chat.key, content, Date.now(), { messageId: firstMessageId(results[0]), source, handlerName })
+      if (chat.type === 'group') attention.markRead(chat.key)
+    }
     return results
   }
 
@@ -513,7 +629,7 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     }
   }
 
-  function createSetupApi(file) {
+  function createSetupApi(file, registerCleanup = () => {}) {
     const fileName = path.basename(file)
     const defaultSource = `handler:${fileName}`
     const events = createEventHelpers(defaultSource)
@@ -529,9 +645,65 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
       warn: (message, ...args) => logger.warn(`[onebot:handler:${fileName}] ${message}`, ...args),
       error: (message, ...args) => logger.error(`[onebot:handler:${fileName}] ${message}`, ...args),
     }
+
+    const onOneBotEvent = (filterOrFn, maybeFn) => {
+      const filter = typeof filterOrFn === 'function' && maybeFn === undefined ? undefined : filterOrFn
+      const fn = typeof filterOrFn === 'function' && maybeFn === undefined ? filterOrFn : maybeFn
+      if (typeof fn !== 'function') throw new TypeError('bot.onOneBotEvent requires a listener function')
+      const entry = { file: fileName, filter, fn }
+      onebotListeners.add(entry)
+      const unsubscribe = () => { onebotListeners.delete(entry) }
+      registerCleanup(unsubscribe)
+      return unsubscribe
+    }
+
+    const cron = (expression, fn) => {
+      if (typeof fn !== 'function') throw new TypeError('bot.cron(expression, fn) requires a callback function')
+      const parsed = parseCronExpression(expression)
+      let stopped = false
+      let timer
+      let nextAt = nextCronTime(parsed, Date.now(), config.timeZone)
+      const arm = () => {
+        if (stopped || disposed || typeof nextAt !== 'number') return
+        const delay = Math.max(10, Math.min(60_000, nextAt - Date.now()))
+        timer = setTimeout(() => {
+          timer = undefined
+          if (stopped || disposed) return
+          const now = Date.now()
+          if (now >= nextAt) {
+            nextAt = nextCronTime(parsed, now, config.timeZone)
+            Promise.resolve().then(() => fn()).catch((error) => {
+              handlerLogger.error(`bot.cron("${parsed.expression}") failed: ${error?.stack ?? error}`)
+            })
+          }
+          arm()
+        }, delay)
+        timer.unref?.()
+      }
+      arm()
+      const stop = () => {
+        stopped = true
+        if (timer !== undefined) {
+          clearTimeout(timer)
+          timer = undefined
+        }
+      }
+      registerCleanup(stop)
+      return stop
+    }
+
     return {
       wake: events.emit,
       events,
+      attention: {
+        inspect: (chatKey) => attention.inspect(chatKey),
+        scheduleCheckIn: (delayMinutes) => attention.scheduleCheckIn(delayMinutes),
+        mute: (chatKey, durationMinutes) => attention.mute(chatKey, durationMinutes),
+        unmute: (chatKey) => attention.unmute(chatKey),
+        summary: () => attention.summary(),
+      },
+      cron,
+      onOneBotEvent,
       scheduler: {
         create: (input) => scheduler.create(input),
         list: () => scheduler.list(),
@@ -789,23 +961,54 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     const execute = async () => {
       if (disposed) return
       const scopeKey = event.chatKey ?? (event.source === 'scheduler' ? 'schedule' : 'event')
-      const baseSessionId = event.sessionId || brain.sessionIdFor(scopeKey, lastSelfId, 0)
-      const meta = contextManager.get(baseSessionId)
-      const sessionId = event.sessionId || brain.sessionIdFor(scopeKey, lastSelfId, meta.epoch)
-      sessionToBase.set(sessionId, baseSessionId)
-      const prompt = buildWakeEventPrompt(event, config.timeZone)
-      const charsBefore = meta.approxChars
-      logger.info(`[onebot] dispatching wake event "${event.name}" (#${event.id}, type=${event.type}, source=${event.source}) to session ${sessionId}`)
+      const isPhoneCheck = event.type === 'chat.phone_check'
+      const turn = await prepareSessionTurn(scopeKey, lastSelfId, undefined, undefined, undefined, {
+        overrideSessionId: event.sessionId,
+        includeHistory: Boolean(event.chatKey),
+        historyCap: isPhoneCheck ? 8 : undefined,
+      })
+      const unreadGroups = []
+      const extraCursors = []
+      if (!event.chatKey && Array.isArray(event.payload?.unreadGroups)) {
+        const perGroupLimit = Math.min(6, Math.max(1, config.context.deltaMessages || 6))
+        for (const item of event.payload.unreadGroups.slice(0, 8)) {
+          if (!item?.chatKey) continue
+          const lastSeq = contextManager.getCursor(turn.baseSessionId, item.chatKey)
+          const res = history.forTurn(item.chatKey, undefined, {
+            isColdStart: lastSeq === 0,
+            lastInjectedSeq: lastSeq,
+            bootstrapLimit: perGroupLimit,
+            deltaLimit: perGroupLimit,
+            filterHandlerNoise: config.context.filterHandlerNoise,
+          })
+          unreadGroups.push({
+            chatKey: item.chatKey,
+            unreadCount: item.unreadCount ?? res.entries.length,
+            entries: res.entries,
+            omittedCount: res.omittedCount,
+          })
+          const latest = item.latestSeq ?? history.lastSeq(item.chatKey)
+          if (latest > 0) extraCursors.push({ chatKey: item.chatKey, seq: latest })
+        }
+      }
+      const prompt = buildWakeEventPrompt(event, config.timeZone, {
+        handoff: turn.handoff,
+        memoryBlocks: turn.memoryBlocks,
+        history: turn.historyResult.entries,
+        omittedCount: turn.historyResult.omittedCount,
+        isDelta: turn.historyResult.isDelta,
+        unreadGroups,
+      })
+      logger.info(`[onebot] dispatching wake event "${event.name}" (#${event.id}, type=${event.type}, source=${event.source}) to session ${turn.sessionId}`)
       await brain.dispatch({
-        sessionId,
+        sessionId: turn.sessionId,
         prompt,
         title: event.chatKey ? `事件唤醒 ${event.name}` : `OneBot 事件唤醒`,
       })
-      const afterChars = contextManager.get(baseSessionId).approxChars
-      contextManager.recordTurn(baseSessionId, {
-        chars: afterChars === charsBefore ? prompt.length : 0,
-        now: Date.now(),
-      })
+      turn.commit(prompt.length)
+      for (const cur of extraCursors) {
+        contextManager.advanceCursor(turn.baseSessionId, cur.chatKey, cur.seq)
+      }
     }
     if (event.chatKey) {
       await enqueue(event.chatKey, execute)
@@ -875,6 +1078,43 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
   async function handleEvent(event, connection) {
     if (disposed) return
     if (event === null || typeof event !== 'object') return
+    if (event.self_id !== undefined && event.self_id !== null && String(event.self_id) !== '') {
+      lastSelfId = String(event.self_id)
+    }
+    if (event.post_type === 'notice' || event.post_type === 'request') {
+      const chatKey = event.group_id !== undefined && event.group_id !== null && String(event.group_id) !== ''
+        ? `group:${event.group_id}`
+        : (event.user_id !== undefined && event.user_id !== null && String(event.user_id) !== '' ? `private:${event.user_id}` : undefined)
+      const listenerCtx = {
+        actions: actionHelpers(connection),
+        chatKey,
+        wake: (input) => createEventHelpers('onebot', chatKey).emit(input),
+      }
+      for (const entry of [...onebotListeners]) {
+        if (!matchesOneBotFilter(event, entry.filter)) continue
+        Promise.resolve()
+          .then(() => entry.fn(event, listenerCtx))
+          .catch((error) => {
+            logger.warn(`[onebot] onOneBotEvent listener in "${entry.file}" failed: ${error?.message ?? error}`)
+          })
+      }
+      const shouldBridge = (event.post_type === 'notice' && config.events.bridgeNotice)
+        || (event.post_type === 'request' && config.events.bridgeRequest)
+      if (shouldBridge && config.llm.enabled && (!chatKey || chatAllowed(config.allowedChats, chatKey))) {
+        const eventPath = oneBotEventPath(event).join('.')
+        void wakeEvents.emit({
+          type: `onebot.${eventPath}`,
+          name: `OneBot ${eventPath}`,
+          source: 'onebot',
+          chatKey,
+          prompt: describeOneBotNonMessage(event),
+          payload: event,
+        }).catch((error) => {
+          logger.warn(`[onebot] failed to bridge OneBot ${eventPath} event: ${error?.message ?? error}`)
+        })
+      }
+      return
+    }
     if (event.post_type !== 'message') return
     const parsed = parseIncomingEvent(event)
     if (parsed === undefined) return
@@ -891,8 +1131,25 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     if (!chatAllowed(config.allowedChats, parsed.chatKey)) return
 
     const currentSeq = history.addUser(parsed)
-    if (config.groupRequireAt && parsed.chat.type === 'group' && !parsed.atMe) {
-      debug(`[onebot] ignored unaddressed group message in ${parsed.chatKey}`)
+    const isGroup = parsed.chat.type === 'group'
+    const phoneCheckOn = config.events.phoneCheckEnabled === true
+    const repliedToBot = Boolean(
+      isGroup
+      && phoneCheckOn
+      && parsed.replyTo
+      && history.findByMessageId(parsed.chatKey, parsed.replyTo)?.role === 'assistant',
+    )
+    const keywordHit = isGroup && phoneCheckOn && attention.matchesKeyword(parsed.text)
+    const directlyAddressed = !isGroup || parsed.atMe || repliedToBot || keywordHit
+
+    if (isGroup && directlyAddressed) {
+      attention.markRead(parsed.chatKey)
+    } else if (isGroup && config.groupRequireAt) {
+      if (phoneCheckOn && config.llm.enabled && chatAllowed(config.llm.allowedChats, parsed.chatKey)) {
+        attention.recordUnread(parsed.chatKey, currentSeq)
+      } else {
+        debug(`[onebot] ignored unaddressed group message in ${parsed.chatKey}`)
+      }
       return
     }
 
@@ -942,6 +1199,10 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
         if (outcome.error !== undefined) await sendHandlerErrorNotice(parsed, connection)
         return
       }
+      if (isGroup && !directlyAddressed && phoneCheckOn && outcome.error === undefined) {
+        attention.recordUnread(parsed.chatKey, currentSeq)
+        return
+      }
       logger.info(`[onebot] ${parsed.chatKey} falling back to DSH session (${outcome.reason})`)
       await runFallback(parsed, connection, outcome, currentSeq)
     })
@@ -983,6 +1244,8 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
       logger.warn(`[onebot] failed to start schedule manager: ${error?.message ?? error}`)
     }
     if (disposed) return
+    attention.start()
+    if (disposed) return
     try {
       await transport.start()
     } catch (error) {
@@ -996,6 +1259,8 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     disposed = true
     scheduler.stop()
     wakeEvents.stop()
+    attention.stop()
+    onebotListeners.clear()
     for (const dispose of globalToolDisposers.splice(0)) {
       try { dispose?.() } catch {}
     }
@@ -1028,6 +1293,7 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     })
     history.setLimit(effectiveHistoryLimit(nextConfig))
     scheduler.setTimeZone(nextConfig.timeZone)
+    attention.reconfigure()
     approvals.updateOptions({
       ttlMs: nextConfig.approval.ttlMinutes * 60_000,
       grantMs: nextConfig.approval.grantMinutes * 60_000,
@@ -1040,6 +1306,7 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     get disposed() { return disposed },
     scheduler,
     events: wakeEvents,
+    attention,
     start,
     stop,
     updateConfig,

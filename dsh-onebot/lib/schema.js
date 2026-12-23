@@ -40,6 +40,16 @@ export const Config = Schema.object({
     memoryEnabled: Schema.boolean().description('Enable scoped lightweight long-term memory files under bot/data/memory/.'),
     memoryMaxChars: Schema.number().min(100).max(20000).step(1).description('Maximum characters allowed in each memory file.'),
   }).description('Context buffering, delta injection, rotation, and optional memory settings.').volatile(),
+  events: Schema.object({
+    selfHealHandlers: Schema.boolean().description('Automatically emit a wake event when background handler hot-reload encounters load/setup errors.'),
+    bridgeNotice: Schema.boolean().description('Bridge incoming OneBot notice events (pokes, recalls, member join/leave, etc.) into the wake-up event bus.'),
+    bridgeRequest: Schema.boolean().description('Bridge incoming OneBot friend/group request events into the wake-up event bus.'),
+    phoneCheckEnabled: Schema.boolean().description('Follow a self-paced personal rhythm: ignore routine group noise and glance at unread group messages together once every checkMinMinutes..checkMaxMinutes (zero tokens when nothing is unread).'),
+    checkMinMinutes: Schema.number().min(1).max(720).step(1).description('Minimum minutes between self-paced phone checks (default 30).'),
+    checkMaxMinutes: Schema.number().min(1).max(1440).step(1).description('Maximum minutes between self-paced phone checks (default 180).'),
+    keywords: Schema.array(Schema.string()).description('Extra wake keywords (e.g. bot nickname) in group messages treated like a phone notification.'),
+    quietHours: Schema.string().description('Optional overnight quiet window in "HH:MM-HH:MM" (configured timeZone), e.g. "01:00-07:30", pausing routine phone checks.'),
+  }).description('Event wake-up, self-healing, OneBot notice/request bridging, and self-paced phone-checking settings.').volatile(),
   timeZone: Schema.string().description('IANA time zone used in model prompts (for example Asia/Shanghai).').volatile(),
   scaffold: Schema.boolean().description('Initialize missing bot docs and example handlers on first run.'),
   onebot: Schema.object({

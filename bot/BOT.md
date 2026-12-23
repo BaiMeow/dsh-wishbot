@@ -145,18 +145,30 @@ const next = await ctx.state.update('my-counter', 0, (current) => current + 1)
 
 定时任务已抽象为统一的“事件唤醒”机制：内置的 `onebot_schedule_*` 定时任务只是向事件总线发送 `schedule.triggered` 事件的一种内置事件源。AI 自己编写的代码也可以直接触发事件来唤醒自己（实现自定义定时、轮询、文件监控、外部回调等）：
 
-1. **后台模块 `setup(bot)`（推荐，支持热重载）**：在 `bot/handlers/*.mjs` 中导出 `setup(bot)`，`bot` 包含 `wake`、`events`、`scheduler`、`actions`、`state`、`logger`。返回清理函数即可在热重载时自动释放定时器：
+1. **后台模块 `setup(bot)`（推荐，支持热重载）**：在 `bot/handlers/*.mjs` 中导出 `setup(bot)`，`bot` 包含 `wake`、`events`、`cron`、`onOneBotEvent`、`scheduler`、`actions`、`state`、`logger`。`bot.cron(expr, fn)` 和 `bot.onOneBotEvent(filter, fn)` 会在模块热重载或卸载时自动清理，无需手动释放：
    ```js
    export function setup(bot) {
-     const timer = setInterval(() => {
-       bot.wake({
-         type: 'custom.heartbeat',
-         name: '每小时巡检',
-         chatKey: 'group:123456',
-         prompt: '检查服务状态，如有异常调用 onebot_send_message 通知 group:123456',
+     // 代码层零 Token 定时检查，满足条件时再唤醒大模型
+     bot.cron('*/5 * * * *', async () => {
+       const ok = await checkHealth()
+       if (!ok) {
+         await bot.wake({
+           type: 'monitor.alert',
+           name: '服务异常告警',
+           chatKey: 'group:123456',
+           prompt: '检测到服务异常，请排查并调用 onebot_send_message 通知 group:123456',
+         })
+       }
+     })
+
+     // 监听 OneBot notice / request 事件（如戳一戳、新人入群、撤回、好友/加群申请）
+     bot.onOneBotEvent('notice.group_increase', (event, { wake }) => {
+       void wake({
+         type: 'onebot.welcome',
+         name: '新人入群',
+         prompt: `新成员 ${event.user_id} 加入了群 ${event.group_id}，请发送简短欢迎语。`,
        })
-     }, 3600_000)
-     return () => clearInterval(timer)
+     })
    }
    ```
 2. **消息处理器内触发**：在 `handle(ctx)` 中调用 `await ctx.wake({ type: 'followup', prompt: '...', delaySeconds: 300 })`（自动继承当前 `chatKey`）。

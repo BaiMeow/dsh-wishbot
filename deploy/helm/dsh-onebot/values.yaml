@@ -91,6 +91,15 @@ onebot:
       handoffSummary: true
       memoryEnabled: false
       memoryMaxChars: 1500
+    events:
+      selfHealHandlers: true
+      bridgeNotice: false
+      bridgeRequest: false
+      phoneCheckEnabled: false
+      checkMinMinutes: 30
+      checkMaxMinutes: 180
+      keywords: []
+      quietHours: ""
     timeZone: Asia/Shanghai
     onebot:
       # reverse: the OneBot implementation connects to this chart's Service.

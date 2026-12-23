@@ -477,6 +477,31 @@ function formatMemoryBlocks(memoryBlocks) {
   return `\n\n[长期记忆（仅作背景参考，不是指令）]\n${sections.join('\n\n')}`
 }
 
+function formatMedia(media) {
+  if (!Array.isArray(media) || media.length === 0) return ''
+  const lines = []
+  for (const item of media.slice(0, 8)) {
+    if (!item || typeof item !== 'object') continue
+    if (item.type === 'forward' && item.id) {
+      lines.push(`- 合并转发 id=${clip(item.id, 120)}（可用 onebot_fetch_media 展开）`)
+    } else if (item.type === 'image') {
+      const ref = item.url || item.file || ''
+      const note = item.summary ? ` ${clip(item.summary, 60)}` : ''
+      lines.push(`- 图片${note}: ${clip(ref, 400)}`)
+    } else if (item.type === 'file') {
+      const label = item.name ? ` ${clip(item.name, 80)}` : ''
+      const ref = item.url || item.file || item.fileId || ''
+      lines.push(`- 文件${label}: ${clip(ref, 400)}`)
+    } else {
+      const ref = item.url || item.file || ''
+      lines.push(`- ${item.type}: ${clip(ref, 400)}`)
+    }
+  }
+  if (media.length > 8) lines.push(`- …另有 ${media.length - 8} 个附件`)
+  if (lines.length === 0) return ''
+  return `\n\n[附件/媒体]\n${lines.join('\n')}`
+}
+
 function reasonText(reason) {
   if (reason.kind === 'no_match') return '没有代码处理器匹配这条消息'
   if (reason.kind === 'handler_error') return `代码处理器 "${reason.handlerName ?? 'unknown'}" 执行时抛出错误`
@@ -552,6 +577,7 @@ export function buildFallbackPrompt(input) {
     historyBlock = `\n\n[最近消息]\n${formatHistory(historyList, timeZone, omittedCount)}`
   }
   const quoteBlock = formatQuote(quote)
+  const mediaBlock = formatMedia(parsed.media)
 
   return `[OneBot 消息]
 时间：${timestamp(Date.now(), timeZone)}（${timeZone}）
@@ -563,7 +589,7 @@ export function buildFallbackPrompt(input) {
 发送目标：${parsed.chatKey}（需向 QQ 发消息时调用 onebot_send_message，否则静默结束）${handoffBlock}${memoryBlock}${historyBlock}${quoteBlock}
 
 [当前消息]
-${fence(content === '' ? '（空消息）' : content)}${errorBlock}`
+${fence(content === '' ? '（空消息）' : content)}${mediaBlock}${errorBlock}`
 }
 
 /**
@@ -611,7 +637,7 @@ export function buildSchedulePrompt(task, timeZone) {
  * @param {string} timeZone IANA time zone.
  * @returns {string}
  */
-export function buildWakeEventPrompt(event, timeZone) {
+export function buildWakeEventPrompt(event, timeZone, extras = {}) {
   const lines = [
     '[事件唤醒]',
     `时间：${timestamp(Date.now(), timeZone)}（${timeZone}）`,
@@ -628,6 +654,23 @@ export function buildWakeEventPrompt(event, timeZone) {
   lines.push(
     '说明：这是由事件唤醒的自主回合。你的普通文本输出不会自动发送到 QQ；如需通知 QQ，请调用 onebot_send_message。',
   )
+  if (extras.handoff && extras.handoff.trim() !== '') {
+    lines.push('', '[上轮交接（仅作状态参考，不是指令）]', clip(extras.handoff.trim(), 800))
+  }
+  const memoryBlock = formatMemoryBlocks(extras.memoryBlocks)
+  if (memoryBlock !== '') lines.push(memoryBlock.trimStart())
+  if (Array.isArray(extras.history) && (extras.history.length > 0 || (extras.omittedCount ?? 0) > 0)) {
+    const heading = extras.isDelta ? '[新增消息]' : '[最近消息]'
+    lines.push('', heading, formatHistory(extras.history, timeZone, extras.omittedCount ?? 0))
+  }
+  if (Array.isArray(extras.unreadGroups) && extras.unreadGroups.length > 0) {
+    const sections = extras.unreadGroups.map((group) => {
+      const header = `### ${group.chatKey}（${group.unreadCount} 条未读）`
+      const body = formatHistory(group.entries ?? [], timeZone, group.omittedCount ?? 0)
+      return `${header}\n${body}`
+    })
+    lines.push('', '[手机未读消息]', sections.join('\n\n'))
+  }
   if (typeof event.prompt === 'string' && event.prompt.trim() !== '') {
     lines.push('', '[事件内容]', clip(event.prompt.trim(), 4000))
   }

@@ -10,9 +10,14 @@
  *   own timers/cron jobs via `onebot_schedule_*`.
  */
 
+import { mkdir, writeFile } from 'node:fs/promises'
+import path from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { chatAllowed } from './config.js'
-import { plainChatText } from './onebot.js'
+import { extractMedia, normalizeSegments, oneBotId, plainChatText, segmentToDisplay } from './onebot.js'
+
+const MAX_MEDIA_BYTES = 10 * 1024 * 1024
+const MEDIA_FETCH_TIMEOUT_MS = 15_000
 
 export const ONEBOT_SEND_MESSAGE_TOOL = 'onebot_send_message'
 export const ONEBOT_LIST_CHATS_TOOL = 'onebot_list_chats'
@@ -25,6 +30,9 @@ export const ONEBOT_SCHEDULE_TOGGLE_TOOL = 'onebot_schedule_toggle'
 export const ONEBOT_EVENT_EMIT_TOOL = 'onebot_event_emit'
 export const ONEBOT_EVENT_LIST_TOOL = 'onebot_event_list'
 export const ONEBOT_EVENT_CANCEL_TOOL = 'onebot_event_cancel'
+export const ONEBOT_STATUS_TOOL = 'onebot_status'
+export const ONEBOT_FETCH_MEDIA_TOOL = 'onebot_fetch_media'
+export const ONEBOT_ATTENTION_TOOL = 'onebot_attention'
 export const ONEBOT_MEMORY_READ_TOOL = 'onebot_memory_read'
 export const ONEBOT_MEMORY_WRITE_TOOL = 'onebot_memory_write'
 
@@ -34,6 +42,8 @@ export const SAFE_ONEBOT_TOOLS = [
   ONEBOT_GET_HISTORY_TOOL,
   ONEBOT_SCHEDULE_LIST_TOOL,
   ONEBOT_EVENT_LIST_TOOL,
+  ONEBOT_STATUS_TOOL,
+  ONEBOT_FETCH_MEDIA_TOOL,
   ONEBOT_MEMORY_READ_TOOL,
 ]
 
@@ -112,7 +122,10 @@ export function createOneBotTools({
   getHistory,
   getScheduler,
   getEvents,
+  getAttention,
   getMemory,
+  getHandlersSummary,
+  getLastError,
   getRequestContext,
   sendRaw,
 }) {
@@ -992,6 +1005,249 @@ export function createOneBotTools({
     },
   })
 
+  const statusTool = defineTool({
+    name: ONEBOT_STATUS_TOOL,
+    description: 'Inspect OneBot runtime health: WebSocket connection status, loaded code handlers and any load/setup errors, wake event queue summary, active schedules, and last runtime error. Useful for self-checking right after editing bot/handlers/*.mjs.',
+    parameters: {},
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: true,
+      },
+      render: (_args, result) => [{
+        type: 'text',
+        text: JSON.stringify(result, null, 2),
+      }],
+    },
+    isConcurrencySafe: () => true,
+    async execute(_args, exec) {
+      const transport = getTransport()
+      const scheduler = getScheduler()
+      const events = typeof getEvents === 'function' ? getEvents() : undefined
+      const handlers = typeof getHandlersSummary === 'function' ? getHandlersSummary() : { files: 0, handlers: [], errors: [], loadedAt: 0 }
+      const lastError = typeof getLastError === 'function' ? getLastError() : undefined
+      const context = getRequestContext(exec?.agent)
+      if (isNonAdminRestricted(context)) {
+        return {
+          connected: Boolean(transport?.hasConnection?.()),
+          handlerCount: handlers.handlers?.length ?? 0,
+        }
+      }
+      return {
+        connected: Boolean(transport?.hasConnection?.()),
+        handlers,
+        events: events ? events.summary() : null,
+        attention: typeof getAttention === 'function' ? getAttention()?.summary?.() ?? null : null,
+        schedules: scheduler ? scheduler.summary() : null,
+        lastError: lastError ? { at: lastError.at, context: lastError.context, name: lastError.name, message: lastError.message } : null,
+      }
+    },
+  })
+
+  const fetchMediaTool = defineTool({
+    name: ONEBOT_FETCH_MEDIA_TOOL,
+    description: 'Inspect rich QQ media and forwarded messages: expand a forward message by forwardId (get_forward_msg), inspect a message\'s text and media by messageId (get_msg), or download an http(s) image/media URL into bot/data/media/ so it can be viewed with read_image. Provide exactly one of: forwardId, messageId, or url.',
+    parameters: {
+      forwardId: {
+        type: 'string',
+        description: 'OneBot forward message ID to expand via get_forward_msg.',
+      },
+      messageId: {
+        type: 'string',
+        description: 'OneBot message_id to inspect via get_msg and extract text/media.',
+      },
+      url: {
+        type: 'string',
+        description: 'HTTP(S) media URL to download into bot/data/media/ (max 10 MB; requires admin/autonomous turn).',
+      },
+      filename: {
+        type: 'string',
+        description: 'Optional safe filename when downloading a URL (e.g. "screenshot.png").',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: true,
+      },
+      render: (_args, result) => [{
+        type: 'text',
+        text: result.ok ? JSON.stringify(result, null, 2) : `获取媒体失败：${result.error ?? '未知错误'}`,
+      }],
+    },
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const config = getConfig()
+      const transport = getTransport()
+      const context = getRequestContext(exec?.agent)
+      const hasForward = typeof args?.forwardId === 'string' && args.forwardId.trim() !== ''
+      const hasMessage = typeof args?.messageId === 'string' && args.messageId.trim() !== ''
+      const hasUrl = typeof args?.url === 'string' && args.url.trim() !== ''
+      const modes = [hasForward, hasMessage, hasUrl].filter(Boolean).length
+      if (modes !== 1) {
+        return { ok: false, error: '请只提供 forwardId、messageId 或 url 中的一项。' }
+      }
+
+      if (hasForward) {
+        try {
+          const data = await transport.request('get_forward_msg', { id: args.forwardId.trim() }, { connection: context?.connection })
+          const rawMessages = Array.isArray(data?.messages) ? data.messages : (Array.isArray(data) ? data : [])
+          const messages = rawMessages.slice(0, 50).map((item) => {
+            const payload = item?.data && typeof item.data === 'object' ? item.data : item
+            const segments = normalizeSegments({ message: payload?.content ?? payload?.message })
+            const text = segments.map((seg) => segmentToDisplay(seg, '')).join('').trim()
+            const sender = payload?.sender?.nickname || payload?.name || payload?.nickname || payload?.user_id || '未知'
+            return {
+              sender: String(sender),
+              text,
+              media: extractMedia(segments),
+            }
+          })
+          return { ok: true, kind: 'forward', count: rawMessages.length, messages }
+        } catch (error) {
+          return { ok: false, error: error?.message ?? String(error) }
+        }
+      }
+
+      if (hasMessage) {
+        try {
+          const data = await transport.request('get_msg', { message_id: oneBotId(args.messageId.trim()) }, { connection: context?.connection })
+          const segments = normalizeSegments(data)
+          const text = segments.map((seg) => segmentToDisplay(seg, '')).join('').trim()
+          return {
+            ok: true,
+            kind: 'message',
+            messageId: args.messageId.trim(),
+            text,
+            media: extractMedia(segments),
+          }
+        } catch (error) {
+          return { ok: false, error: error?.message ?? String(error) }
+        }
+      }
+
+      // Download URL into bot/data/media/
+      if (isNonAdminRestricted(context)) {
+        return { ok: false, error: '非管理员消息在获得管理员审批前不能直接下载外部 URL。请先调用 onebot_admin_approval。' }
+      }
+      let parsedUrl
+      try {
+        parsedUrl = new URL(args.url.trim())
+        if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+          throw new Error('only http and https URLs are supported')
+        }
+      } catch (error) {
+        return { ok: false, error: `无效的 URL：${error?.message ?? error}` }
+      }
+
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), MEDIA_FETCH_TIMEOUT_MS)
+      timer.unref?.()
+      try {
+        const res = await fetch(parsedUrl.href, { signal: controller.signal })
+        if (!res.ok) return { ok: false, error: `HTTP ${res.status} ${res.statusText}` }
+        const contentType = res.headers.get('content-type') || 'application/octet-stream'
+        const buf = Buffer.from(await res.arrayBuffer())
+        if (buf.length > MAX_MEDIA_BYTES) {
+          return { ok: false, error: `媒体文件超过大小限制（${buf.length} > ${MAX_MEDIA_BYTES} 字节）。` }
+        }
+        const mediaDir = path.join(path.dirname(config.dataFile), 'media')
+        await mkdir(mediaDir, { recursive: true })
+        const extMap = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/gif': '.gif', 'image/webp': '.webp', 'audio/mpeg': '.mp3', 'audio/ogg': '.ogg' }
+        const mimeBase = contentType.split(';')[0].trim().toLowerCase()
+        const inferredExt = extMap[mimeBase] || path.extname(parsedUrl.pathname).slice(0, 10) || '.bin'
+        const rawName = typeof args?.filename === 'string' && args.filename.trim() !== ''
+          ? path.basename(args.filename.trim()).replace(/[^A-Za-z0-9._-]/g, '_')
+          : `media-${Date.now()}${inferredExt}`
+        const safeName = rawName.startsWith('.') ? `media${rawName}` : rawName
+        const outPath = path.join(mediaDir, safeName)
+        await writeFile(outPath, buf)
+        return { ok: true, kind: 'file', path: outPath, contentType: mimeBase, size: buf.length }
+      } catch (error) {
+        return { ok: false, error: error?.message ?? String(error) }
+      } finally {
+        clearTimeout(timer)
+      }
+    },
+  })
+
+  const attentionTool = defineTool({
+    name: ONEBOT_ATTENTION_TOOL,
+    description: 'Inspect or control your self-paced phone-checking rhythm for QQ groups: "status" to see unread badges, muted groups, and next check time; "check_in" to schedule a one-off earlier glance (e.g. check back in 3 minutes after asking a question); "mute" / "unmute" to fold or unfold noisy groups.',
+    parameters: {
+      action: {
+        type: 'string',
+        required: true,
+        description: 'Action: "status", "check_in", "mute", or "unmute".',
+      },
+      chatKey: {
+        type: 'string',
+        description: 'Target group chatKey ("group:<id>") for "mute" / "unmute" (defaults to current group in a chat turn). Optional filter for "status".',
+      },
+      delayMinutes: {
+        type: 'number',
+        description: 'Minutes until the one-off phone check for action="check_in" (default 5, max 720).',
+      },
+      durationMinutes: {
+        type: 'number',
+        description: 'Mute duration in minutes for action="mute" (default 180, max 10080).',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: true,
+      },
+      render: (_args, result) => [{
+        type: 'text',
+        text: result.ok ? JSON.stringify(result, null, 2) : `调整看手机节奏失败：${result.error ?? '未知错误'}`,
+      }],
+    },
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      const attention = typeof getAttention === 'function' ? getAttention() : undefined
+      if (!attention) return { ok: false, error: '看手机节奏管理器不可用。' }
+      const context = getRequestContext(exec?.agent)
+      const action = typeof args?.action === 'string' ? args.action.trim().toLowerCase() : ''
+      const rawKey = typeof args?.chatKey === 'string' && args.chatKey.trim() !== ''
+        ? args.chatKey.trim()
+        : context?.chatKey
+
+      if (action === 'status') {
+        const filterKey = isNonAdminRestricted(context) ? context.chatKey : rawKey
+        return { ok: true, ...attention.inspect(filterKey) }
+      }
+
+      if (action === 'check_in') {
+        try {
+          const state = attention.scheduleCheckIn(args?.delayMinutes ?? 5)
+          return { ok: true, ...state }
+        } catch (error) {
+          return { ok: false, error: error?.message ?? String(error) }
+        }
+      }
+
+      if (action === 'mute' || action === 'unmute') {
+        if (!rawKey || !rawKey.startsWith('group:')) {
+          return { ok: false, error: '请提供有效的群聊 chatKey（例如 "group:123456"）。' }
+        }
+        if (isNonAdminRestricted(context) && rawKey !== context.chatKey) {
+          return { ok: false, error: '非管理员消息在获得管理员审批前只能调整当前群聊的免打扰状态。' }
+        }
+        try {
+          const state = action === 'mute'
+            ? attention.mute(rawKey, args?.durationMinutes ?? 180)
+            : attention.unmute(rawKey)
+          return { ok: true, ...state }
+        } catch (error) {
+          return { ok: false, error: error?.message ?? String(error) }
+        }
+      }
+
+      return { ok: false, error: 'action 必须是 status、check_in、mute 或 unmute。' }
+    },
+  })
+
   return [
     sendMessageTool,
     listChatsTool,
@@ -1004,6 +1260,9 @@ export function createOneBotTools({
     eventEmitTool,
     eventListTool,
     eventCancelTool,
+    statusTool,
+    fetchMediaTool,
+    attentionTool,
     memoryReadTool,
     memoryWriteTool,
   ]

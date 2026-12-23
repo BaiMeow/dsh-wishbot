@@ -5,6 +5,7 @@
 
 import os from 'node:os'
 import path from 'node:path'
+import { parseQuietHours } from './attention.js'
 
 const CHAT_KEY = /^(group|private):.+$/
 
@@ -223,6 +224,28 @@ export function normalizeConfig(input) {
     memoryEnabled: booleanValue(contextRaw.memoryEnabled, false, 'context.memoryEnabled'),
     memoryMaxChars: optionalInteger(contextRaw.memoryMaxChars, 1500, 'context.memoryMaxChars', { min: 100, max: 20000 }),
   }
+  const eventsRaw = raw.events !== null && typeof raw.events === 'object' && !Array.isArray(raw.events) ? raw.events : {}
+  const quietHoursRaw = trimmed(eventsRaw.quietHours) ?? ''
+  if (quietHoursRaw !== '') parseQuietHours(quietHoursRaw)
+  const keywordsRaw = eventsRaw.keywords
+  const keywords = Array.isArray(keywordsRaw)
+    ? [...new Set(keywordsRaw.map((item) => stringValue(item).trim()).filter(Boolean))]
+    : []
+  const checkMinMinutes = optionalInteger(eventsRaw.checkMinMinutes, 30, 'events.checkMinMinutes', { min: 1, max: 720 })
+  const checkMaxMinutes = optionalInteger(eventsRaw.checkMaxMinutes, Math.max(180, checkMinMinutes), 'events.checkMaxMinutes', { min: 1, max: 1440 })
+  if (checkMaxMinutes < checkMinMinutes) {
+    throw new Error('onebot: events.checkMaxMinutes must be >= events.checkMinMinutes')
+  }
+  const events = {
+    selfHealHandlers: booleanValue(eventsRaw.selfHealHandlers, true, 'events.selfHealHandlers'),
+    bridgeNotice: booleanValue(eventsRaw.bridgeNotice, false, 'events.bridgeNotice'),
+    bridgeRequest: booleanValue(eventsRaw.bridgeRequest, false, 'events.bridgeRequest'),
+    phoneCheckEnabled: booleanValue(eventsRaw.phoneCheckEnabled, false, 'events.phoneCheckEnabled'),
+    checkMinMinutes,
+    checkMaxMinutes,
+    keywords,
+    quietHours: quietHoursRaw,
+  }
   const timeZone = trimmed(raw.timeZone) ?? 'Asia/Shanghai'
   try {
     new Intl.DateTimeFormat('en-US', { timeZone }).format(0)
@@ -251,6 +274,7 @@ export function normalizeConfig(input) {
     maxMessageChars,
     historyLimit,
     context,
+    events,
     timeZone,
     scaffold: booleanValue(raw.scaffold, true, 'scaffold'),
     onebot: {

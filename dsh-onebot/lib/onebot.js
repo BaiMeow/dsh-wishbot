@@ -149,6 +149,44 @@ export function textOfContent(content) {
 }
 
 /**
+ * Extract structured media/attachment metadata from normalized OneBot segments
+ * so the Agent can inspect image URLs, forward message IDs, and files.
+ * @param {Array<{type: string, data: Record<string, any>}>} segments normalized segments.
+ * @returns {Array<Record<string, any>>}
+ */
+export function extractMedia(segments) {
+  if (!Array.isArray(segments)) return []
+  const items = []
+  for (const segment of segments) {
+    if (!segment || typeof segment !== 'object') continue
+    const data = segment.data ?? {}
+    if (segment.type === 'image') {
+      const entry = { type: 'image' }
+      if (asText(data.url) !== '') entry.url = asText(data.url)
+      if (asText(data.file) !== '') entry.file = asText(data.file)
+      if (asText(data.summary) !== '') entry.summary = asText(data.summary)
+      if (entry.url || entry.file) items.push(entry)
+    } else if (segment.type === 'record' || segment.type === 'video') {
+      const entry = { type: segment.type }
+      if (asText(data.url) !== '') entry.url = asText(data.url)
+      if (asText(data.file) !== '') entry.file = asText(data.file)
+      if (entry.url || entry.file) items.push(entry)
+    } else if (segment.type === 'file') {
+      const entry = { type: 'file' }
+      if (asText(data.name) !== '') entry.name = asText(data.name)
+      if (asText(data.url) !== '') entry.url = asText(data.url)
+      if (asText(data.file) !== '') entry.file = asText(data.file)
+      if (asText(data.file_id) !== '') entry.fileId = asText(data.file_id)
+      items.push(entry)
+    } else if (segment.type === 'forward') {
+      const id = asText(data.id)
+      if (id !== '') items.push({ type: 'forward', id })
+    }
+  }
+  return items
+}
+
+/**
  * Convert an incoming OneBot event into the canonical form the plugin processes.
  * Returns undefined for unsupported, self-authored, or malformed events.
  * @param {Record<string, any>} event raw OneBot event.
@@ -208,6 +246,7 @@ export function parseIncomingEvent(event) {
     messageId: event.message_id,
     messageSeq,
     segments,
+    media: extractMedia(segments),
     rawText,
     text,
     fullText,
