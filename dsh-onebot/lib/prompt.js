@@ -605,6 +605,47 @@ export function buildSchedulePrompt(task, timeZone) {
 }
 
 /**
+ * Build the autonomous prompt delivered to the Agent when any wake event fires
+ * (schedules, handler code triggers, workspace file-drop events, or tool emits).
+ * @param {any} event normalized wake event.
+ * @param {string} timeZone IANA time zone.
+ * @returns {string}
+ */
+export function buildWakeEventPrompt(event, timeZone) {
+  const lines = [
+    '[事件唤醒]',
+    `时间：${timestamp(Date.now(), timeZone)}（${timeZone}）`,
+    `事件：${event.name || event.type || '未命名事件'} (#${event.id})`,
+    `类型：${event.type || 'custom'}`,
+    `来源：${event.source || 'code'}`,
+  ]
+  if (event.chatKey) lines.push(`关联聊天键：${event.chatKey}`)
+  if (event.type === 'schedule.triggered' && event.payload && typeof event.payload === 'object') {
+    const { scheduleId, kind, cron, runCount } = event.payload
+    const detail = kind === 'cron' ? `周期任务 (${cron})` : '一次性定时任务'
+    lines.push(`定时任务：${detail}${scheduleId ? ` #${scheduleId}` : ''}${typeof runCount === 'number' ? `（第 ${runCount} 次）` : ''}`)
+  }
+  lines.push(
+    '说明：这是由事件唤醒的自主回合。你的普通文本输出不会自动发送到 QQ；如需通知 QQ，请调用 onebot_send_message。',
+  )
+  if (typeof event.prompt === 'string' && event.prompt.trim() !== '') {
+    lines.push('', '[事件内容]', clip(event.prompt.trim(), 4000))
+  }
+  if (event.payload !== undefined) {
+    let serialized = ''
+    try {
+      serialized = JSON.stringify(event.payload, null, 2)
+    } catch {
+      serialized = String(event.payload)
+    }
+    if (serialized !== '' && serialized !== '{}') {
+      lines.push('', '[事件数据]', fence(clip(serialized, 3000)))
+    }
+  }
+  return lines.join('\n')
+}
+
+/**
  * Build the continuation prompt delivered to the persistent DSH session after
  * an admin approves a pending request.
  * @param {any} entry approved request entry.

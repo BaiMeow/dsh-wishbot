@@ -15,6 +15,8 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { textOfContent } from './onebot.js'
 import {
   ONEBOT_CALL_ACTION_TOOL,
+  ONEBOT_EVENT_CANCEL_TOOL,
+  ONEBOT_EVENT_EMIT_TOOL,
   ONEBOT_SCHEDULE_CREATE_TOOL,
   ONEBOT_SCHEDULE_DELETE_TOOL,
   ONEBOT_SCHEDULE_TOGGLE_TOOL,
@@ -476,6 +478,8 @@ export class SessionBrain {
             exec?.name === ONEBOT_SCHEDULE_CREATE_TOOL
             || exec?.name === ONEBOT_SCHEDULE_DELETE_TOOL
             || exec?.name === ONEBOT_SCHEDULE_TOGGLE_TOOL
+            || exec?.name === ONEBOT_EVENT_EMIT_TOOL
+            || exec?.name === ONEBOT_EVENT_CANCEL_TOOL
           ) {
             return undefined
           }

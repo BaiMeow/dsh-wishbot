@@ -9,6 +9,7 @@
  */
 
 import { createHash } from 'node:crypto'
+import { watch } from 'node:fs'
 import { readdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -40,13 +41,22 @@ function moduleDisposer(mod) {
   return undefined
 }
 
+function moduleSetup(mod) {
+  if (mod !== null && typeof mod === 'object') {
+    if (typeof mod.setup === 'function') return mod.setup
+    if (typeof mod.onLoad === 'function') return mod.onLoad
+  }
+  return undefined
+}
+
 export class HandlerEngine {
   /**
-   * @param {{ handlersDir: string, logger: { info: Function, warn: Function, error: Function } }} options engine options.
+   * @param {{ handlersDir: string, logger: { info: Function, warn: Function, error: Function }, createSetupApi?: (file: string) => any }} options engine options.
    */
-  constructor({ handlersDir, logger }) {
+  constructor({ handlersDir, logger, createSetupApi }) {
     this.handlersDir = handlersDir
     this.logger = logger
+    this.createSetupApi = typeof createSetupApi === 'function' ? createSetupApi : undefined
     this.loading = undefined
     this.generation = 0
     this.cache = new Map()
@@ -54,6 +64,48 @@ export class HandlerEngine {
     this.errors = []
     this.files = []
     this.loadedAt = 0
+    this.watcher = undefined
+    this.watchDebounce = undefined
+  }
+
+  /**
+   * Watch handlersDir for file changes so background `setup()` modules
+   * hot-reload even when no QQ message arrives.
+   */
+  startWatching() {
+    if (this.watcher !== undefined) return
+    try {
+      this.watcher = watch(this.handlersDir, (_eventType, filename) => {
+        if (typeof filename === 'string' && (!filename.endsWith('.mjs') || filename.startsWith('_') || filename.startsWith('.'))) {
+          return
+        }
+        if (this.watchDebounce !== undefined) clearTimeout(this.watchDebounce)
+        this.watchDebounce = setTimeout(() => {
+          this.watchDebounce = undefined
+          void this.load().catch((error) => {
+            this.logger.warn(`[onebot] handler hot-reload scan failed: ${error?.message ?? error}`)
+          })
+        }, 80)
+        this.watchDebounce.unref?.()
+      })
+      this.watcher.on?.('error', (error) => {
+        this.logger.warn(`[onebot] handler directory watcher error: ${error?.message ?? error}`)
+      })
+      this.watcher.unref?.()
+    } catch (error) {
+      this.logger.warn(`[onebot] could not watch handlers directory "${this.handlersDir}": ${error?.message ?? error}`)
+    }
+  }
+
+  stopWatching() {
+    if (this.watchDebounce !== undefined) {
+      clearTimeout(this.watchDebounce)
+      this.watchDebounce = undefined
+    }
+    if (this.watcher !== undefined) {
+      try { this.watcher.close() } catch {}
+      this.watcher = undefined
+    }
   }
 
   /**
@@ -150,13 +202,38 @@ export class HandlerEngine {
     const candidates = Array.isArray(exported) ? exported : exported === undefined ? [] : [exported]
     const handlers = []
     const errors = []
-    const dispose = moduleDisposer(mod)
+    const modDispose = moduleDisposer(mod)
+    const setupFn = moduleSetup(mod)
+    let setupCleanup
+
+    if (setupFn !== undefined) {
+      try {
+        const api = this.createSetupApi ? this.createSetupApi(file) : undefined
+        const returned = await setupFn(api)
+        if (typeof returned === 'function') setupCleanup = returned
+      } catch (error) {
+        errors.push({
+          file,
+          message: `setup() failed: ${error?.message ?? String(error)}`,
+          stack: error?.stack,
+        })
+      }
+    }
+
+    const dispose = (setupCleanup !== undefined || modDispose !== undefined)
+      ? async () => {
+        if (typeof setupCleanup === 'function') await setupCleanup()
+        if (typeof modDispose === 'function') await modDispose()
+      }
+      : undefined
 
     if (candidates.length === 0) {
-      errors.push({
-        file,
-        message: 'handler module must default-export a handler object or array, or export "handlers"',
-      })
+      if (setupFn === undefined) {
+        errors.push({
+          file,
+          message: 'handler module must default-export a handler object or array, export "handlers", or export "setup"',
+        })
+      }
       return { hash, handlers, errors, dispose }
     }
 
@@ -207,8 +284,9 @@ export class HandlerEngine {
     for (const file of files) await this.removeCached(file)
   }
 
-  /** Release watcher-free loader resources and run optional module dispose hooks. */
+  /** Release watcher/loader resources and run optional module dispose hooks. */
   async dispose() {
+    this.stopWatching()
     await this.disposeAllCached()
   }
 

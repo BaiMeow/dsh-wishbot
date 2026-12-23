@@ -22,6 +22,9 @@ export const ONEBOT_SCHEDULE_CREATE_TOOL = 'onebot_schedule_create'
 export const ONEBOT_SCHEDULE_LIST_TOOL = 'onebot_schedule_list'
 export const ONEBOT_SCHEDULE_DELETE_TOOL = 'onebot_schedule_delete'
 export const ONEBOT_SCHEDULE_TOGGLE_TOOL = 'onebot_schedule_toggle'
+export const ONEBOT_EVENT_EMIT_TOOL = 'onebot_event_emit'
+export const ONEBOT_EVENT_LIST_TOOL = 'onebot_event_list'
+export const ONEBOT_EVENT_CANCEL_TOOL = 'onebot_event_cancel'
 export const ONEBOT_MEMORY_READ_TOOL = 'onebot_memory_read'
 export const ONEBOT_MEMORY_WRITE_TOOL = 'onebot_memory_write'
 
@@ -30,6 +33,7 @@ export const SAFE_ONEBOT_TOOLS = [
   ONEBOT_LIST_CHATS_TOOL,
   ONEBOT_GET_HISTORY_TOOL,
   ONEBOT_SCHEDULE_LIST_TOOL,
+  ONEBOT_EVENT_LIST_TOOL,
   ONEBOT_MEMORY_READ_TOOL,
 ]
 
@@ -107,6 +111,7 @@ export function createOneBotTools({
   getTransport,
   getHistory,
   getScheduler,
+  getEvents,
   getMemory,
   getRequestContext,
   sendRaw,
@@ -784,6 +789,209 @@ export function createOneBotTools({
     },
   })
 
+  const eventEmitTool = defineTool({
+    name: ONEBOT_EVENT_EMIT_TOOL,
+    description: 'Emit a wake-up event that autonomously wakes this Agent (immediately or after a delay / at a specific timestamp). Useful for event-driven workflows, deferred follow-ups, or self-triggering tasks; scheduled tasks are built on top of this same wake-up mechanism.',
+    parameters: {
+      type: {
+        type: 'string',
+        description: 'Event type identifier, e.g. "custom.reminder", "task.followup", "check.status". Defaults to "custom".',
+      },
+      name: {
+        type: 'string',
+        description: 'Short human-readable name for the event.',
+      },
+      prompt: {
+        type: 'string',
+        description: 'Instruction delivered when the event wakes the Agent. Provide prompt and/or payload.',
+      },
+      payload: {
+        type: 'object',
+        description: 'Optional structured JSON data attached to the event.',
+        additionalProperties: true,
+      },
+      chatKey: {
+        type: 'string',
+        description: 'Optional QQ chatKey (group:<id> or private:<id>) associated with this event. Defaults to the current chat when called from a QQ message turn.',
+      },
+      delaySeconds: {
+        type: 'number',
+        description: 'Optional delay in seconds before firing (0 or omitted fires immediately). Mutually exclusive with deliverAt.',
+      },
+      deliverAt: {
+        type: 'string',
+        description: 'Optional ISO-8601 timestamp when the event should fire. Mutually exclusive with delaySeconds.',
+      },
+      dedupeKey: {
+        type: 'string',
+        description: 'Optional deduplication key to prevent duplicate wake-ups within the dedupe window.',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean', required: true },
+          status: { type: 'string' },
+          event: { oneOf: [{ type: 'object', additionalProperties: true }, { type: 'null' }] },
+          error: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+      render: (_args, result) => [{
+        type: 'text',
+        text: result.ok
+          ? (result.status === 'scheduled'
+            ? `已预约事件唤醒 #${result.event.id}（${result.event.name}），触发时间：${result.event.deliverAtFormatted ?? '稍后'}。`
+            : `已触发事件唤醒 #${result.event.id}（${result.event.name}，状态：${result.status}）。`)
+          : `触发事件唤醒失败：${result.error ?? '未知错误'}`,
+      }],
+    },
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      const config = getConfig()
+      const events = typeof getEvents === 'function' ? getEvents() : undefined
+      if (!events) return { ok: false, event: null, error: '事件唤醒管理器不可用。' }
+      const context = getRequestContext(exec?.agent)
+      const chatKey = typeof args?.chatKey === 'string' && args.chatKey.trim() !== ''
+        ? args.chatKey.trim()
+        : context?.chatKey
+      if (chatKey !== undefined) {
+        const parsedChat = parseChatKey(chatKey)
+        if (parsedChat === undefined) {
+          return { ok: false, event: null, error: `无效的 chatKey "${chatKey}"。` }
+        }
+        if (isNonAdminRestricted(context) && parsedChat.key !== context.chatKey) {
+          return { ok: false, event: null, error: '非管理员消息在获得管理员审批前只能为当前聊天触发事件唤醒。请先调用 onebot_admin_approval。' }
+        }
+        if (!isTargetAllowed(config, parsedChat.key)) {
+          return { ok: false, event: null, error: `目标聊天 "${parsedChat.key}" 不在允许的聊天列表中。` }
+        }
+      } else if (isNonAdminRestricted(context)) {
+        return { ok: false, event: null, error: '非管理员消息在获得管理员审批前只能为当前聊天触发事件唤醒。请先调用 onebot_admin_approval。' }
+      }
+      try {
+        const emitted = await events.emit({
+          type: args?.type,
+          name: args?.name,
+          source: 'tool',
+          prompt: args?.prompt,
+          payload: args?.payload,
+          chatKey,
+          sessionId: exec?.agent?.id,
+          delaySeconds: args?.delaySeconds,
+          deliverAt: args?.deliverAt,
+          dedupeKey: args?.dedupeKey,
+        })
+        return {
+          ok: true,
+          status: emitted.status,
+          event: {
+            ...emitted.event,
+            deliverAtFormatted: formatTime(emitted.event.deliverAt, config.timeZone),
+          },
+        }
+      } catch (error) {
+        return { ok: false, event: null, error: error?.message ?? String(error) }
+      }
+    },
+  })
+
+  const eventListTool = defineTool({
+    name: ONEBOT_EVENT_LIST_TOOL,
+    description: 'List pending delayed wake-up events and recent wake-up event records managed by the OneBot runtime.',
+    parameters: {
+      limit: {
+        type: 'integer',
+        description: 'Maximum number of recent event records to include (default 20).',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          timeZone: { type: 'string', required: true },
+          pending: {
+            type: 'array',
+            required: true,
+            items: { type: 'object', additionalProperties: true },
+          },
+          recent: {
+            type: 'array',
+            required: true,
+            items: { type: 'object', additionalProperties: true },
+          },
+        },
+        additionalProperties: false,
+      },
+      render: (_args, result) => [{
+        type: 'text',
+        text: JSON.stringify(result, null, 2),
+      }],
+    },
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const config = getConfig()
+      const events = typeof getEvents === 'function' ? getEvents() : undefined
+      if (!events) return { timeZone: config.timeZone, pending: [], recent: [] }
+      const context = getRequestContext(exec?.agent)
+      const restricted = isNonAdminRestricted(context)
+      const filter = (item) => !restricted || item.chatKey === context?.chatKey
+      const pending = events.listPending().filter(filter).map((item) => ({
+        ...item,
+        deliverAtFormatted: formatTime(item.deliverAt, config.timeZone),
+      }))
+      const limit = Number.isInteger(args?.limit) && args.limit > 0 ? args.limit : 20
+      const recent = events.recent(limit).filter(filter).map((item) => ({
+        ...item,
+        atFormatted: formatTime(item.at, config.timeZone),
+      }))
+      return { timeZone: config.timeZone, pending, recent }
+    },
+  })
+
+  const eventCancelTool = defineTool({
+    name: ONEBOT_EVENT_CANCEL_TOOL,
+    description: 'Cancel a pending delayed wake-up event by its ID.',
+    parameters: {
+      id: {
+        type: 'string',
+        required: true,
+        description: 'Pending event ID returned by onebot_event_emit or onebot_event_list.',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean', required: true },
+          id: { type: 'string', required: true },
+          cancelled: { type: 'boolean', required: true },
+        },
+        additionalProperties: false,
+      },
+      render: (_args, result) => [{
+        type: 'text',
+        text: result.cancelled ? `已取消待触发事件 #${result.id}。` : `未找到待触发事件 #${result.id}。`,
+      }],
+    },
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      const id = String(args?.id ?? '').trim()
+      const events = typeof getEvents === 'function' ? getEvents() : undefined
+      if (!events) return { ok: false, id, cancelled: false }
+      const context = getRequestContext(exec?.agent)
+      if (isNonAdminRestricted(context)) {
+        const existing = events.getPending(id)
+        if (existing !== undefined && existing.chatKey !== context.chatKey) {
+          return { ok: false, id, cancelled: false }
+        }
+      }
+      const cancelled = await events.cancel(id)
+      return { ok: cancelled, id, cancelled }
+    },
+  })
+
   return [
     sendMessageTool,
     listChatsTool,
@@ -793,6 +1001,9 @@ export function createOneBotTools({
     scheduleListTool,
     scheduleDeleteTool,
     scheduleToggleTool,
+    eventEmitTool,
+    eventListTool,
+    eventCancelTool,
     memoryReadTool,
     memoryWriteTool,
   ]

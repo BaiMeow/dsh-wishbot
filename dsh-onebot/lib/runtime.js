@@ -11,10 +11,11 @@ import path from 'node:path'
 import { ApprovalQueue } from './approval.js'
 import { chatAllowed, userAllowed } from './config.js'
 import { ContextManager, MemoryStore } from './context.js'
+import { WakeEventManager } from './events.js'
 import { HandlerEngine, serializeError } from './handlers.js'
 import { SessionBrain } from './llm.js'
 import { normalizeSegments, oneBotId, parseIncomingEvent, segmentToDisplay, splitText } from './onebot.js'
-import { RecentHistory, buildApprovedPrompt, buildFallbackPrompt, buildHandoffPrompt, buildSchedulePrompt } from './prompt.js'
+import { RecentHistory, buildApprovedPrompt, buildFallbackPrompt, buildHandoffPrompt, buildWakeEventPrompt } from './prompt.js'
 import { ScheduleManager } from './scheduler.js'
 import { JsonState } from './state.js'
 import { createOneBotTools } from './tools.js'
@@ -104,14 +105,40 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     logger,
   })
   const sessionToBase = new Map()
-  const engine = new HandlerEngine({ handlersDir: config.handlersDir, logger })
   const stateStore = new JsonState(config.dataFile, logger)
+  const wakeEventsFile = path.join(dataDir, 'events.json')
+  const wakeEventsInbox = path.join(dataDir, 'events', 'inbox')
+  const wakeEvents = new WakeEventManager({
+    file: wakeEventsFile,
+    inboxDir: wakeEventsInbox,
+    logger,
+    onWake: (event) => runWakeEvent(event),
+  })
   const schedulesFile = path.join(dataDir, 'schedules.json')
   const scheduler = new ScheduleManager({
     file: schedulesFile,
     timeZone: config.timeZone,
     logger,
-    onTrigger: (task) => runScheduledTask(task),
+    onTrigger: (task) => wakeEvents.emit({
+      type: 'schedule.triggered',
+      name: task.name,
+      source: 'scheduler',
+      prompt: task.prompt,
+      chatKey: task.chatKey,
+      sessionId: task.sessionId,
+      payload: {
+        scheduleId: task.id,
+        kind: task.kind,
+        cron: task.cron,
+        runCount: task.runCount,
+        maxRuns: task.maxRuns,
+      },
+    }).then(() => undefined),
+  })
+  const engine = new HandlerEngine({
+    handlersDir: config.handlersDir,
+    logger,
+    createSetupApi: (file) => createSetupApi(file),
   })
   let globalToolsActive = false
   const globalToolDisposers = []
@@ -121,6 +148,7 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     getTransport: () => transport,
     getHistory: () => history,
     getScheduler: () => scheduler,
+    getEvents: () => wakeEvents,
     getMemory: () => memoryStore,
     getRequestContext: (agent) => brain.getRequestContext(agent),
     sendRaw: (chat, content, connection, options) => sendRaw(chat, content, connection, options),
@@ -180,6 +208,7 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
           sessionMode: config.sessionMode,
         },
         schedules: scheduler.summary(),
+        events: wakeEvents.summary(),
         context: {
           persistHistory: config.context.persistHistory,
           cachedChats: history.byChat.size,
@@ -465,6 +494,57 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     }
   }
 
+  function createEventHelpers(defaultSource, defaultChatKey) {
+    const emit = (input) => {
+      const normalized = typeof input === 'string'
+        ? { prompt: input }
+        : (input !== null && typeof input === 'object' ? { ...input } : input)
+      if (normalized !== null && typeof normalized === 'object') {
+        if (!normalized.source && defaultSource) normalized.source = defaultSource
+        if (!normalized.chatKey && defaultChatKey) normalized.chatKey = defaultChatKey
+      }
+      return wakeEvents.emit(normalized)
+    }
+    return {
+      emit,
+      cancel: (id) => wakeEvents.cancel(id),
+      listPending: () => wakeEvents.listPending(),
+      recent: (limit) => wakeEvents.recent(limit),
+    }
+  }
+
+  function createSetupApi(file) {
+    const fileName = path.basename(file)
+    const defaultSource = `handler:${fileName}`
+    const events = createEventHelpers(defaultSource)
+    const state = {
+      get: (key, fallback) => stateStore.get(key, fallback),
+      set: (key, value) => stateStore.set(key, value),
+      delete: (key) => stateStore.delete(key),
+      update: (key, fallback, updater) => stateStore.update(key, fallback, updater),
+    }
+    const handlerLogger = {
+      debug: (message, ...args) => logger.debug?.(`[onebot:handler:${fileName}] ${message}`, ...args),
+      info: (message, ...args) => logger.info(`[onebot:handler:${fileName}] ${message}`, ...args),
+      warn: (message, ...args) => logger.warn(`[onebot:handler:${fileName}] ${message}`, ...args),
+      error: (message, ...args) => logger.error(`[onebot:handler:${fileName}] ${message}`, ...args),
+    }
+    return {
+      wake: events.emit,
+      events,
+      scheduler: {
+        create: (input) => scheduler.create(input),
+        list: () => scheduler.list(),
+        get: (id) => scheduler.get(id),
+        remove: (id) => scheduler.remove(id),
+        setEnabled: (id, enabled) => scheduler.setEnabled(id, enabled),
+      },
+      actions: actionHelpers(undefined),
+      state,
+      logger: handlerLogger,
+    }
+  }
+
   function createHandlerContext(parsed, connection, handlersMeta, getActiveHandlerName = () => undefined) {
     const actions = actionHelpers(connection)
     const state = {
@@ -478,6 +558,17 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
       info: (message, ...args) => logger.info(`[onebot:handler] ${message}`, ...args),
       warn: (message, ...args) => logger.warn(`[onebot:handler] ${message}`, ...args),
       error: (message, ...args) => logger.error(`[onebot:handler] ${message}`, ...args),
+    }
+    const events = createEventHelpers(undefined, parsed.chatKey)
+    const emitWithHandlerSource = (input) => {
+      const activeName = getActiveHandlerName()
+      const normalized = typeof input === 'string'
+        ? { prompt: input }
+        : (input !== null && typeof input === 'object' ? { ...input } : input)
+      if (normalized !== null && typeof normalized === 'object' && !normalized.source) {
+        normalized.source = activeName ? `handler:${activeName}` : 'handler'
+      }
+      return events.emit(normalized)
     }
     return {
       event: parsed.event,
@@ -506,6 +597,11 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
         connection,
         replyOptions(parsed, { ...(options ?? {}), source: 'handler', handlerName: getActiveHandlerName() }),
       ),
+      wake: emitWithHandlerSource,
+      events: {
+        ...events,
+        emit: emitWithHandlerSource,
+      },
       actions,
       state,
       logger: handlerLogger,
@@ -688,21 +784,22 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     })
   }
 
-  async function runScheduledTask(task) {
+  async function runWakeEvent(event) {
     if (disposed || !config.llm.enabled) return
     const execute = async () => {
       if (disposed) return
-      const baseSessionId = task.sessionId || brain.sessionIdFor(task.chatKey ?? 'schedule', lastSelfId, 0)
+      const scopeKey = event.chatKey ?? (event.source === 'scheduler' ? 'schedule' : 'event')
+      const baseSessionId = event.sessionId || brain.sessionIdFor(scopeKey, lastSelfId, 0)
       const meta = contextManager.get(baseSessionId)
-      const sessionId = task.sessionId || brain.sessionIdFor(task.chatKey ?? 'schedule', lastSelfId, meta.epoch)
+      const sessionId = event.sessionId || brain.sessionIdFor(scopeKey, lastSelfId, meta.epoch)
       sessionToBase.set(sessionId, baseSessionId)
-      const prompt = buildSchedulePrompt(task, config.timeZone)
+      const prompt = buildWakeEventPrompt(event, config.timeZone)
       const charsBefore = meta.approxChars
-      logger.info(`[onebot] dispatching scheduled task "${task.name}" (#${task.id}) to session ${sessionId}`)
+      logger.info(`[onebot] dispatching wake event "${event.name}" (#${event.id}, type=${event.type}, source=${event.source}) to session ${sessionId}`)
       await brain.dispatch({
         sessionId,
         prompt,
-        title: task.chatKey ? `定时任务 ${task.name}` : `OneBot 定时任务`,
+        title: event.chatKey ? `事件唤醒 ${event.name}` : `OneBot 事件唤醒`,
       })
       const afterChars = contextManager.get(baseSessionId).approxChars
       contextManager.recordTurn(baseSessionId, {
@@ -710,8 +807,8 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
         now: Date.now(),
       })
     }
-    if (task.chatKey) {
-      await enqueue(task.chatKey, execute)
+    if (event.chatKey) {
+      await enqueue(event.chatKey, execute)
     } else {
       await execute()
     }
@@ -861,11 +958,19 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     await Promise.allSettled([history.load(), contextManager.load()])
     if (disposed) return
     try {
+      await wakeEvents.start()
+    } catch (error) {
+      noteError('events-start', error)
+      logger.warn(`[onebot] failed to start wake event manager: ${error?.message ?? error}`)
+    }
+    if (disposed) return
+    try {
       const snapshot = await engine.load()
       for (const error of snapshot.errors) {
         logger.warn(`[onebot] handler load error in ${error.file}: ${error.message}`)
       }
       if (snapshot.handlers.length > 0) logger.info(`[onebot] loaded ${snapshot.handlers.length} handler(s) from ${config.handlersDir}`)
+      engine.startWatching()
     } catch (error) {
       logger.warn(`[onebot] initial handler scan failed: ${error?.message ?? error}`)
     }
@@ -890,6 +995,7 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     if (disposed) return
     disposed = true
     scheduler.stop()
+    wakeEvents.stop()
     for (const dispose of globalToolDisposers.splice(0)) {
       try { dispose?.() } catch {}
     }
@@ -933,6 +1039,7 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     get lastError() { return lastError },
     get disposed() { return disposed },
     scheduler,
+    events: wakeEvents,
     start,
     stop,
     updateConfig,

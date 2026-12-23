@@ -23,6 +23,7 @@
 - 以 `_` 或 `.` 开头的文件会被忽略（适合放草稿或模板，如 `_template.mjs`）。
 - 文件按文件名升序加载；同一文件内的数组按数组顺序执行。
 - 默认导出可以是一个处理器对象或处理器对象数组；也可以导出命名变量 `handlers`。
+- 支持导出生命周期函数 `setup(bot)`（或 `onLoad(bot)`），在模块加载/热重载时自动执行（即便没有新的 QQ 消息也会自动监听目录热重载）；若 `setup` 返回清理函数，会在重载或卸载时自动调用。只导出 `setup` 而无消息处理器的纯后台事件源/自定义定时模块也是合法的。
 - 模块内容变化时插件会重新导入该文件。可导出命名函数 `dispose`（或 `onUnload`），在模块被替换或卸载时调用，用于清理定时器/全局监听等副作用；它可以是异步的。
 - 模块加载失败（语法错误、没有 `handle` 等）会记录为加载错误。其他正常处理器仍会继续工作；当需要后备 LLM 时，错误会一并写进提示，交给会话来修复。
 
@@ -79,6 +80,8 @@ export default {
   isAdmin,        // 发送者是否在插件配置的 admins 列表中
   handlers,       // 当前已加载处理器元数据：[{ name, description, file }]
   reply,          // (content, options?) => Promise<OneBot 响应数组>
+  wake,           // (event) => Promise<{ event, status }> 主动触发 AI 事件唤醒（默认带当前 chatKey）
+  events,         // { emit, cancel, listPending, recent } 统一事件唤醒接口
   actions,        // 低层 OneBot 动作，见下
   state,          // 持久 JSON 状态，见下
   logger: { debug, info, warn, error },
@@ -137,6 +140,37 @@ const next = await ctx.state.update('my-counter', 0, (current) => current + 1)
 - 读操作返回深拷贝，修改返回值不会自动写回；写操作为读-改-写并串行执行。
 - 建议用带命名空间的键，例如 `counter:${ctx.chat.key}`，避免不同功能或聊天互相覆盖。
 - `update` 的 updater 可以是同步函数；不要在里面做长时间网络请求，避免长期占用写入锁。
+
+## 事件唤醒（Event Wake-up）与代码自触发
+
+定时任务已抽象为统一的“事件唤醒”机制：内置的 `onebot_schedule_*` 定时任务只是向事件总线发送 `schedule.triggered` 事件的一种内置事件源。AI 自己编写的代码也可以直接触发事件来唤醒自己（实现自定义定时、轮询、文件监控、外部回调等）：
+
+1. **后台模块 `setup(bot)`（推荐，支持热重载）**：在 `bot/handlers/*.mjs` 中导出 `setup(bot)`，`bot` 包含 `wake`、`events`、`scheduler`、`actions`、`state`、`logger`。返回清理函数即可在热重载时自动释放定时器：
+   ```js
+   export function setup(bot) {
+     const timer = setInterval(() => {
+       bot.wake({
+         type: 'custom.heartbeat',
+         name: '每小时巡检',
+         chatKey: 'group:123456',
+         prompt: '检查服务状态，如有异常调用 onebot_send_message 通知 group:123456',
+       })
+     }, 3600_000)
+     return () => clearInterval(timer)
+   }
+   ```
+2. **消息处理器内触发**：在 `handle(ctx)` 中调用 `await ctx.wake({ type: 'followup', prompt: '...', delaySeconds: 300 })`（自动继承当前 `chatKey`）。
+3. **独立脚本落盘触发（无网络沙箱也可用）**：任意脚本（Node / Python / Shell）向 `bot/data/events/inbox/<id>.json` 写入事件 JSON（建议先写 `.tmp` 再原子重命名，以 `.` 或 `_` 开头的文件会被忽略），运行时会立即读取、删除并唤醒 AI：
+   ```json
+   {
+     "type": "script.done",
+     "name": "数据同步完成",
+     "chatKey": "group:123456",
+     "prompt": "数据已同步，请汇总结果并调用 onebot_send_message 发送到 group:123456",
+     "payload": { "rows": 42 }
+   }
+   ```
+   事件对象支持可选字段 `delaySeconds` / `deliverAt`（延迟触发并持久化到 `bot/data/events.json`）以及 `dedupeKey`（防重复唤醒）。
 
 ## 示例
 
