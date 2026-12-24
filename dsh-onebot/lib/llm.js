@@ -30,6 +30,7 @@ import {
   FORGED_WAKE_USER_PROMPT,
   buildForgedInitialAssistantText,
   isCodingAgentSection,
+  shouldDropInjectedContext,
 } from './persona.js'
 
 const SANDBOX_RANK = { 'read-only': 0, 'workspace-write': 1, 'danger-full-access': 2 }
@@ -366,12 +367,25 @@ export class SessionBrain {
         })
         if (typeof removeIdentity === 'function') disposers.push(removeIdentity)
       }
+      if (systemPrompt && typeof systemPrompt.suppressRuntimeContext === 'function') {
+        const unsuppress = systemPrompt.suppressRuntimeContext()
+        if (typeof unsuppress === 'function') disposers.push(unsuppress)
+      }
+      if (typeof agent.inject === 'function') {
+        const originalInject = agent.inject
+        agent.inject = function atriInject(message, ...rest) {
+          if (shouldDropInjectedContext(message?.source)) return undefined
+          return originalInject.call(this, message, ...rest)
+        }
+        disposers.push(() => { agent.inject = originalInject })
+      }
       if (typeof agentCtx.on === 'function') {
         const offAssemble = agentCtx.on('system-prompt/assemble', async (assembly, _context, next) => {
           const result = await next()
           if (result && Array.isArray(result.sections)) {
             result.sections = result.sections.filter((section) => !isCodingAgentSection(section?.name))
           }
+          if (result && Array.isArray(result.contexts)) result.contexts = []
           return result
         })
         if (typeof offAssemble === 'function') disposers.push(offAssemble)

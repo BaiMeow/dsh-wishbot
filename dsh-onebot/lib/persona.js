@@ -102,3 +102,25 @@ export function isCodingAgentSection(name) {
   if (CODING_AGENT_SECTION_EXACT.has(lower)) return true
   return CODING_AGENT_SECTION_PREFIXES.some((prefix) => lower.startsWith(prefix))
 }
+
+const DROPPED_INJECT_KINDS = new Set([
+  'user-approval',
+  'runtime-context',
+  'skill-catalog',
+  'time-context',
+])
+
+/**
+ * Whether a synthetic `agent.inject()` context message (runtime snapshot, skill
+ * catalog, approval/time notices, ...) should be kept out of ATRI's session.
+ * Workspace AGENTS.md instructions and ordinary one-off notices are kept.
+ * @param {{kind?: string, form?: string}|undefined} source message source.
+ * @returns {boolean}
+ */
+export function shouldDropInjectedContext(source) {
+  if (!source || typeof source !== 'object') return false
+  const kind = typeof source.kind === 'string' ? source.kind.toLowerCase() : ''
+  if (kind === 'user' || kind === 'model' || kind === 'tool') return false
+  if (DROPPED_INJECT_KINDS.has(kind)) return true
+  return source.form === 'snapshot' || source.form === 'catalog'
+}
