@@ -403,7 +403,7 @@ test('runtime preserves shared bot session across chats while rotating with hand
         model: { current: () => undefined, select: () => {} },
         followup(message) {
           const text = message.content[0].text
-          const isSummary = text.includes('[上下文压缩交接]')
+          const isSummary = text.includes('[记忆淡去前的便签]')
           turns.push({ sessionId: id, text, isSummary })
           const turn = turns.length
           emit('agent/inbox/claimed', { agent, message, turn })

@@ -228,7 +228,7 @@ test('Event tools enforce non-admin chat isolation and support emit/list/cancel'
     }, 'Asia/Shanghai')
     assert.match(rendered, /\[事件唤醒\]/)
     assert.match(rendered, /schedule\.triggered/)
-    assert.match(rendered, /周期任务 \(0 8 \* \* \*\)/)
+    assert.match(rendered, /周期提醒 \(0 8 \* \* \*\)/)
     assert.match(rendered, /发送早报/)
 
     events.stop()

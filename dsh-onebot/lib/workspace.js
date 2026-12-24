@@ -37,7 +37,9 @@ export async function prepareWorkspace(config, logger) {
   // like an existing one and skip the starter files.
   const hadBotRoot = await exists(config.botRoot)
   await ensureDirectory(config.handlersDir)
-  await ensureDirectory(path.dirname(config.dataFile))
+  const dataDir = path.dirname(config.dataFile)
+  await ensureDirectory(dataDir)
+  await ensureDirectory(path.join(dataDir, 'diary'))
   if (!config.scaffold) return
 
   if (!await exists(config.docsFile)) {

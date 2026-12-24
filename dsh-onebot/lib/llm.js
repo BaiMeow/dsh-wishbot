@@ -14,6 +14,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { textOfContent } from './onebot.js'
 import {
+  DIARY_WRITE_TOOL,
   ONEBOT_ATTENTION_TOOL,
   ONEBOT_CALL_ACTION_TOOL,
   ONEBOT_EVENT_CANCEL_TOOL,
@@ -24,6 +25,12 @@ import {
   SAFE_ONEBOT_TOOLS,
   isReadOnlyOneBotAction,
 } from './tools.js'
+import {
+  ATRI_IDENTITY_SECTION,
+  FORGED_WAKE_USER_PROMPT,
+  buildForgedInitialAssistantText,
+  isCodingAgentSection,
+} from './persona.js'
 
 const SANDBOX_RANK = { 'read-only': 0, 'workspace-write': 1, 'danger-full-access': 2 }
 export const ADMIN_APPROVAL_TOOL = 'onebot_admin_approval'
@@ -103,6 +110,7 @@ export class SessionBrain {
     this.activeContexts = new Map()
     this.pendingContexts = new Map()
     this.approvalTools = new Map()
+    this.personaCleanups = new Map()
 
     this.listeners.push(
       ctx.on('session/event', (session, event) => this.#onSessionEvent(session, event)),
@@ -290,12 +298,111 @@ export class SessionBrain {
     }
 
     await this.#configureAgent(agent)
-    if (created && typeof title === 'string' && title !== '') this.#setTitle(agent, title)
+    if (created) {
+      this.#seedInitialMonologue(agent)
+      if (typeof title === 'string' && title !== '') this.#setTitle(agent, title)
+    }
     return { agent, created }
+  }
+
+  #seedInitialMonologue(agent) {
+    const session = agent?.session
+    if (!session || typeof session.append !== 'function') return
+    if (typeof session.seq === 'number' && session.seq > 0) return
+    const now = Date.now()
+    const currentModel = agent.model?.current?.()
+    const provider = currentModel?.provider || this.config?.llm?.provider || 'deepseek-official'
+    const model = currentModel?.model || this.config?.llm?.model || 'deepseek-flash'
+    const monologue = buildForgedInitialAssistantText()
+    try {
+      session.append([
+        ['turn/start', { turn: 1 }],
+        ['user/message', {
+          id: randomUUID(),
+          role: 'user',
+          content: [{ type: 'text', text: FORGED_WAKE_USER_PROMPT }],
+          source: { kind: 'user' },
+        }, { surfaceOp: 'append' }],
+        ['step/start', { turn: 1, step: 1 }],
+        ['assistant/message', {
+          turn: 1,
+          step: 1,
+          message: {
+            id: randomUUID(),
+            role: 'assistant',
+            content: [{ type: 'text', text: monologue }],
+            source: { kind: 'model', provider, model },
+          },
+          stream: [{
+            type: 'text-chunks',
+            time0: now,
+            index: 0,
+            dt: [0],
+            texts: [monologue],
+          }],
+        }, { surfaceOp: 'append' }],
+        ['step/end', { turn: 1, step: 1 }],
+        ['turn/end', { turn: 1, reason: { kind: 'completed' } }],
+      ])
+      this.logger.info(`[onebot] seeded initial ATRI monologue for session "${session.id}"`)
+    } catch (error) {
+      this.#warnOnce('seedMonologue', `[onebot] could not seed initial ATRI monologue: ${error?.message ?? error}`)
+    }
+  }
+
+  #ensurePersonaSupport(agent) {
+    if (this.personaCleanups.has(agent)) return
+    const agentCtx = agent?.ctx
+    if (!agentCtx) return
+    const disposers = []
+    try {
+      const systemPrompt = agentCtx.systemPrompt ?? agentCtx.get?.('systemPrompt')
+      if (systemPrompt && typeof systemPrompt.section === 'function') {
+        const removeIdentity = systemPrompt.section({
+          name: 'atri:identity',
+          order: -1000,
+          text: ATRI_IDENTITY_SECTION,
+          interpolate: false,
+        })
+        if (typeof removeIdentity === 'function') disposers.push(removeIdentity)
+      }
+      if (typeof agentCtx.on === 'function') {
+        const offAssemble = agentCtx.on('system-prompt/assemble', async (assembly, _context, next) => {
+          const result = await next()
+          if (result && Array.isArray(result.sections)) {
+            result.sections = result.sections.filter((section) => !isCodingAgentSection(section?.name))
+          }
+          return result
+        })
+        if (typeof offAssemble === 'function') disposers.push(offAssemble)
+      }
+    } catch (error) {
+      for (const dispose of disposers) {
+        try { dispose() } catch {}
+      }
+      this.#warnOnce('personaSupport', `[onebot] could not attach ATRI persona prompt filter: ${error?.message ?? error}`)
+      return
+    }
+    if (disposers.length === 0) return
+    let cleaned = false
+    const cleanup = () => {
+      if (cleaned) return
+      cleaned = true
+      for (const dispose of disposers.splice(0)) {
+        try { dispose() } catch {}
+      }
+    }
+    this.personaCleanups.set(agent, cleanup)
+    if (typeof agentCtx.effect === 'function') {
+      try {
+        agentCtx.effect(() => cleanup, 'dsh-onebot: ATRI persona prompt')
+      } catch {}
+    }
   }
 
   async #configureAgent(agent) {
     const session = agent.session
+    this.#ensurePersonaSupport(agent)
     const desiredPreset = this.config.llm.permissionPreset
     const permissionPresets = this.ctx.get('permissionPresets')
     const sandboxPolicy = this.ctx.get('sandboxPolicy')
@@ -366,6 +473,11 @@ export class SessionBrain {
     if (cleanup !== undefined) {
       try { cleanup() } catch {}
     }
+    const personaCleanup = this.personaCleanups.get(agent)
+    this.personaCleanups.delete(agent)
+    if (personaCleanup !== undefined) {
+      try { personaCleanup() } catch {}
+    }
   }
 
   #ensureApprovalSupport(agent) {
@@ -382,12 +494,12 @@ export class SessionBrain {
     try {
       const definition = defineTool({
         name: ADMIN_APPROVAL_TOOL,
-        description: 'Submit an async approval request to the OneBot bot administrators (configured QQ admins) for a risky operation requested by a non-admin QQ user. If the user is already an admin or has an active temporary trust grant, returns approved=true immediately. Otherwise notifies the admins and returns status="pending" immediately without blocking: do NOT call restricted tools in this turn; end the turn cleanly (the plugin already notified the chat with the approval code), and once an admin approves, the runtime will automatically resume this session with approval pre-granted.',
+        description: '当普通好友或群友请我做比较敏感的操作（如改文件、运行系统命令、跨聊天发消息或修改后台小功能）时，向管理员发一条确认请求。如果对方本来就是管理员或已获临时授权，会直接返回 approved=true；否则会通知管理员并立刻返回 status="pending"——此时先不要继续调用受限工具，直接结束这一轮等待即可，管理员同意后会自动提醒我继续。',
         parameters: {
           summary: {
             type: 'string',
             required: true,
-            description: 'Short description of what the user asked for and what you plan to change or run; this text is sent to the admins for review.',
+            description: '简短说明对方请求了什么、我打算做什么，用来发给管理员确认。',
           },
         },
         output: {
@@ -482,6 +594,7 @@ export class SessionBrain {
             || exec?.name === ONEBOT_EVENT_EMIT_TOOL
             || exec?.name === ONEBOT_EVENT_CANCEL_TOOL
             || exec?.name === ONEBOT_ATTENTION_TOOL
+            || exec?.name === DIARY_WRITE_TOOL
           ) {
             return undefined
           }
@@ -753,6 +866,10 @@ export class SessionBrain {
       try { cleanup() } catch {}
     }
     this.approvalTools.clear()
+    for (const cleanup of [...this.personaCleanups.values()]) {
+      try { cleanup() } catch {}
+    }
+    this.personaCleanups.clear()
     this.activeContexts.clear()
     this.pendingContexts.clear()
   }

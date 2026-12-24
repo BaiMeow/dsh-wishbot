@@ -291,7 +291,7 @@ test('fallback prompt keeps the current message once and omits static instructio
     timeZone: 'Asia/Shanghai',
     senderIsAdmin: true,
   })
-  assert.ok(prompt.startsWith('[OneBot 消息]\n'))
+  assert.ok(prompt.startsWith('[QQ 消息]\n'))
   assert.match(prompt, /please fix it/)
   assert.equal(prompt.split('please fix it').length - 1, 1)
   assert.match(prompt, /TypeError: boom/)

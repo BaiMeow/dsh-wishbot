@@ -13,6 +13,7 @@ import { ApprovalQueue } from './approval.js'
 import { PhoneCheckManager } from './attention.js'
 import { chatAllowed, userAllowed } from './config.js'
 import { ContextManager, MemoryStore } from './context.js'
+import { DiaryStore } from './diary.js'
 import { WakeEventManager } from './events.js'
 import { HandlerEngine, serializeError } from './handlers.js'
 import { SessionBrain } from './llm.js'
@@ -151,6 +152,11 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     dir: path.join(dataDir, 'memory'),
     logger,
   })
+  const diaryStore = new DiaryStore({
+    dir: path.join(dataDir, 'diary'),
+    timeZone: config.timeZone,
+    logger,
+  })
   const sessionToBase = new Map()
   const stateStore = new JsonState(config.dataFile, logger)
   const wakeEventsFile = path.join(dataDir, 'events.json')
@@ -214,12 +220,12 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
       const single = groups.length === 1 ? groups[0] : undefined
       const totalUnread = groups.reduce((sum, g) => sum + g.unreadCount, 0)
       const intro = reason === 'check_in'
-        ? '你按自己刚定的回看计划拿起手机看了一眼 QQ'
-        : '你忙完手头的事，按自己的节奏随手拿起手机看了一眼 QQ'
+        ? '我按自己刚定的回看计划拿起手机看了一眼 QQ'
+        : '我忙完手头的事，按自己的节奏随手拿起手机看了一眼 QQ'
       const summary = single
         ? `${single.chatKey} 有 ${single.unreadCount} 条未读消息`
         : `${groups.length} 个群共有 ${totalUnread} 条未读消息`
-      const prompt = `${intro}（${summary}，下方只展示了各群最近的几条消息，不需要爬楼；如对某个话题感兴趣想看更早记录可调 onebot_get_history）。有想插话或能帮上忙的，用 onebot_send_message 发到对应 chatKey；有值得记的用 onebot_memory_write；都不需要回就直接结束继续做自己的事。如果想等几分钟再看回复，可调 onebot_attention(action="check_in", delayMinutes=...)；如果某个群太吵，可调 onebot_attention(action="mute", chatKey=...)。`
+      const prompt = `${intro}（${summary}，下方只展示了各群最近的几条消息，不需要爬楼；如对某个话题感兴趣想看更早记录可调 onebot_get_history）。有想插话或能帮上忙的，用 onebot_send_message 发到对应 chatKey；有值得记住的趣事、约定或心情可以用 diary_write 记进日记本；都不需要回就直接结束继续做自己的事。如果想等几分钟再看回复，可调 onebot_attention(action="check_in", delayMinutes=...)；如果某个群太吵，可调 onebot_attention(action="mute", chatKey=...)。`
       const dedupeSuffix = groups.map((g) => `${g.chatKey}:${g.latestSeq ?? g.unreadCount}`).join(',')
       return wakeEvents.emit({
         type: 'chat.phone_check',
@@ -246,6 +252,7 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     getEvents: () => wakeEvents,
     getAttention: () => attention,
     getMemory: () => memoryStore,
+    getDiary: () => diaryStore,
     getHandlersSummary: () => engine.summary(),
     getLastError: () => lastError,
     getRequestContext: (agent) => brain.getRequestContext(agent),
@@ -351,8 +358,8 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
   })
 
   function chatTitleFor(parsed) {
-    if (config.sessionMode === 'bot') return `OneBot 机器人 ${parsed.selfId || '未知账号'}`
-    return parsed.chat.type === 'group' ? `QQ 群 ${parsed.chat.id}` : `QQ 私聊 ${parsed.chat.id}`
+    if (config.sessionMode === 'bot') return `ATRI (${parsed.selfId || 'QQ'})`
+    return parsed.chat.type === 'group' ? `ATRI · QQ 群 ${parsed.chat.id}` : `ATRI · QQ 私聊 ${parsed.chat.id}`
   }
 
   async function resolveQuote(parsed, selectedEntries, connection) {
@@ -470,6 +477,15 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
       : { entries: [], omittedCount: 0, isDelta: false }
     const handoff = contextManager.pendingHandoff(baseSessionId)
     const memory = await loadMemoryBlocks(baseSessionId, includeHistory ? chatKey : undefined, isColdStart)
+    let diaryDigest = ''
+    if (isColdStart) {
+      try {
+        const digest = await diaryStore.recentDigest()
+        diaryDigest = digest.text
+      } catch (error) {
+        logger.warn(`[onebot] failed to load recent diary digest: ${error?.message ?? error}`)
+      }
+    }
     const quote = parsed ? await resolveQuote(parsed, historyResult.entries, connection) : undefined
     const charsBefore = meta.approxChars
     const latestCursorSeq = includeHistory ? (currentSeq ?? history.lastSeq(chatKey)) : 0
@@ -478,6 +494,7 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
       sessionId,
       historyResult,
       handoff,
+      diaryDigest,
       memoryBlocks: memory.blocks,
       quote,
       commit(promptLength = 0) {
@@ -839,7 +856,7 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
 
   async function runFallback(parsed, connection, outcome, currentSeq) {
     const turn = await prepareSessionTurn(parsed.chatKey, parsed.selfId, currentSeq, parsed, connection)
-    const { baseSessionId, sessionId, historyResult, handoff, memoryBlocks, quote } = turn
+    const { baseSessionId, sessionId, historyResult, handoff, diaryDigest, memoryBlocks, quote } = turn
     const senderIsAdmin = config.admins.includes(parsed.userId)
     const trust = senderIsAdmin
       ? { trusted: true }
@@ -851,6 +868,7 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
       isDelta: historyResult.isDelta,
       quote,
       handoff,
+      diaryDigest,
       memoryBlocks,
       reason: {
         kind: outcome.reason,
@@ -925,6 +943,7 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
       const turn = await prepareSessionTurn(chatKey, lastSelfId, undefined, entry.payload?.parsed, entry.connection)
       const prompt = buildApprovedPrompt(entry, config.timeZone, {
         handoff: turn.handoff,
+        diaryDigest: turn.diaryDigest,
         memoryBlocks: turn.memoryBlocks,
         history: turn.historyResult.entries,
         omittedCount: turn.historyResult.omittedCount,
@@ -993,6 +1012,7 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
       }
       const prompt = buildWakeEventPrompt(event, config.timeZone, {
         handoff: turn.handoff,
+        diaryDigest: turn.diaryDigest,
         memoryBlocks: turn.memoryBlocks,
         history: turn.historyResult.entries,
         omittedCount: turn.historyResult.omittedCount,
@@ -1293,6 +1313,7 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     })
     history.setLimit(effectiveHistoryLimit(nextConfig))
     scheduler.setTimeZone(nextConfig.timeZone)
+    diaryStore.setTimeZone(nextConfig.timeZone)
     attention.reconfigure()
     approvals.updateOptions({
       ttlMs: nextConfig.approval.ttlMinutes * 60_000,
@@ -1307,6 +1328,7 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
     scheduler,
     events: wakeEvents,
     attention,
+    diary: diaryStore,
     start,
     stop,
     updateConfig,
