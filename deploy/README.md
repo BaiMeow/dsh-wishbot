@@ -76,7 +76,7 @@ oci://ghcr.io/baimeow/charts/dsh-onebot
 ```sh
 helm package deploy/helm/dsh-onebot
 echo "$GHCR_TOKEN" | helm registry login ghcr.io --username <github-user> --password-stdin
-helm push dsh-onebot-0.5.1.tgz oci://ghcr.io/baimeow/charts
+helm push dsh-onebot-0.5.2.tgz oci://ghcr.io/baimeow/charts
 ```
 
 ## Kubernetes 部署
@@ -102,7 +102,7 @@ chart 默认 values **不包含个人 QQ 号、密钥或私有网关地址**：
 ```yaml
 image:
   repository: ghcr.io/baimeow/dsh-wishbot
-  # 留空默认使用 Chart.appVersion（例如 "0.5.1"）
+  # 留空默认使用 Chart.appVersion（例如 "0.5.2"）
   tag: ""
 
 secret:
@@ -148,13 +148,53 @@ persistence:
 - 如果模型仍走当前网关，保留 `baseURL`；若改用官方 DeepSeek API，把它设为 `https://api.deepseek.com` 或删除（由 provider 默认值决定）。模型 ID 不是 `deepseek-flash` 时同时改 `dsh.model.name`。部署前请确认该 API key 对所选端点和模型有效。
 - `onebot.config.onebot.mode: forward` 时，把 `url` 设为 Pod 能访问的 OneBot 正向 WS 地址；此时不会创建 OneBot Service。forward 模式同样需要 access token（放在 Secret 中）。
 
+#### 使用外部模型 API（自定义 URL/Key）同时启用 DeepSeek `web_search` 与 `web_fetch`
+
+通过 `dsh.providers` 注册外部网关路由（基于 `@deepseek-ai/dsh-llm-pi-ai/provider`），同时保留 `dsh.model.baseURL: ""` 与 `DEEPSEEK_API_KEY` 供 DeepSeek Search/Fetch API 使用，并通过 `dsh.webTools` 显式开启 `deepseek-search-api` 和 `deepseek-fetch-api`：
+
+```yaml
+secret:
+  data:
+    DEEPSEEK_API_KEY: "sk-your-deepseek-official-key" # 供 DeepSeek web_search / web_fetch 使用
+    EXTERNAL_API_KEY: "sk-your-external-gateway-key"  # 供外部主模型使用
+    ONEBOT_ACCESS_TOKEN: "replace-with-random-token"
+
+dsh:
+  model:
+    provider: ext
+    name: gpt-5.4
+    # 自定义路由上如果未为模型声明 reasoningEfforts，请将 reasoningEffort 置空 ""
+    reasoningEffort: ""
+    # 保持为空，使内置 deepseek-official 路由指向官方 api.deepseek.com
+    baseURL: ""
+    apiKeyEnv: DEEPSEEK_API_KEY
+
+  providers:
+    ext:
+      displayName: External Gateway
+      # 可选协议：openai-completions / openai-responses / anthropic-messages / google-generative-ai
+      # 若路由键直接使用内置目录名（如 openai / anthropic / openrouter），可省略 api 和 models
+      api: openai-completions
+      baseURL: "https://your-gateway.example.com/v1"
+      apiKeyEnv: EXTERNAL_API_KEY
+      models:
+        - id: gpt-5.4
+
+  webTools:
+    searchProvider: deepseek-search-api
+    fetchProvider: deepseek-fetch-api
+    deepseekApi:
+      searchBilling: api-key
+      fetchBilling: api-key
+```
+
 ### 2. 安装
 
 直接从 GHCR OCI Chart 安装（推荐使用固定版本号）：
 
 ```sh
 helm upgrade --install atri oci://ghcr.io/baimeow/charts/dsh-onebot \
-  --version 0.5.1 \
+  --version 0.5.2 \
   --namespace dsh-bot \
   --create-namespace \
   -f my-values.yaml
@@ -280,7 +320,10 @@ GET http://atri-dsh-onebot-onebot.dsh-bot.svc.cluster.local:8765/_onebot/health
 | --- | --- |
 | `secret.data` | 写入 chart 自动创建的 Secret 的环境变量键值对（默认需含 `DEEPSEEK_API_KEY` 和 `ONEBOT_ACCESS_TOKEN`） |
 | `dsh.web.port` / `dsh.web.service.port` | 容器内 Web 端口与 Service 端口；DSH 自己始终监听 `127.0.0.1` |
-| `dsh.model.*` | 默认模型 provider、模型 ID、推理强度和 API base URL |
+| `dsh.model.*` | 默认模型 provider、模型 ID、推理强度和内置 `deepseek-official` 路由配置 |
+| `dsh.providers` | 额外注册的外部 `pi-ai` 模型路由（按路由键挂载 `@deepseek-ai/dsh-llm-pi-ai/provider`） |
+| `dsh.webTools.*` | `web_search` / `web_fetch` 后端选择（如 `deepseek-search-api`、`deepseek-fetch-api`）及计费/独立端点配置 |
+| `dsh.extraPatch` | 追加到 `overlay.yml` 末尾的自定义 Cordis patch 条目列表 |
 | `dsh.web.trustedHosts` / `dsh.web.publicUrl` | 通过外部 hostname/Ingress 访问 Web 时需要 |
 | `onebot.config.allowedChats` / `admins` | 谁可以触发机器人、谁可以审批 |
 | `onebot.config.onebot.mode` / `url` | reverse/forward 及正向 WS 地址 |

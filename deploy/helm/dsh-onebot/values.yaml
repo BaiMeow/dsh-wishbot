@@ -2,7 +2,7 @@
 # to GHCR; override this for another registry.
 image:
   repository: ghcr.io/baimeow/dsh-wishbot
-  # Leave empty to use Chart.appVersion (e.g. "0.5.1").
+  # Leave empty to use Chart.appVersion (e.g. "0.5.2").
   tag: ""
   pullPolicy: IfNotPresent
 imagePullSecrets: []
@@ -12,8 +12,9 @@ fullnameOverride: ""
 
 # Secret created and managed by this chart. Pass real values via --set or an
 # untracked local values file; do not commit real secrets. It must provide:
-#   DEEPSEEK_API_KEY     - key for the model provider (or dsh.model.apiKeyEnv)
+#   DEEPSEEK_API_KEY     - key for DeepSeek model / DeepSeek Search & Fetch APIs
 #   ONEBOT_ACCESS_TOKEN  - token expected/provided by OneBot (or accessTokenEnv)
+# plus any extra keys referenced by dsh.providers[*].apiKeyEnv or dsh.webTools.
 # Put the same OneBot token in the OneBot implementation's reverse WS config.
 secret:
   data:
@@ -41,15 +42,65 @@ dsh:
       type: ClusterIP
       port: 3080
 
-  # DSH model route. `deepseek-official` is the API-key route; avoid the
-  # desktop account login in a cluster. Leave baseURL empty for the official
-  # DeepSeek endpoint, or set it to a compatible API gateway.
+  # Default DSH model selection and built-in `deepseek-official` route config.
+  # - To use an external gateway (OpenAI / Anthropic / OpenRouter / custom URL)
+  #   while keeping DeepSeek's web_search & web_fetch, declare a route in
+  #   `dsh.providers`, set `dsh.model.provider` + `dsh.model.name` to that
+  #   external route, and leave `baseURL: ""` + `apiKeyEnv: DEEPSEEK_API_KEY`
+  #   intact here so DeepSeek Search/Fetch still authenticates against official
+  #   api.deepseek.com.
+  # - Leave `reasoningEffort` empty ("") to use the model/provider default (for
+  #   custom non-reasoning pi-ai models without declared reasoningEfforts, set
+  #   reasoningEffort: "").
   model:
     provider: deepseek-official
     name: deepseek-flash
     reasoningEffort: max
     baseURL: ""
     apiKeyEnv: DEEPSEEK_API_KEY
+
+  # Additional external LLM provider routes mounted via
+  # `@deepseek-ai/dsh-llm-pi-ai/provider` (keyed by route id).
+  # - Built-in pi-ai catalog routes (e.g. `openai`, `anthropic`, `openrouter`,
+  #   `google`, `xai`, `groq`) inherit protocol & models automatically and only
+  #   need `apiKeyEnv` (and optional `baseURL`).
+  # - Custom gateway route ids must declare `api` (`openai-completions`,
+  #   `openai-responses`, `anthropic-messages`, or `google-generative-ai`),
+  #   `baseURL`, `apiKeyEnv`, and a non-empty `models` list (`- id: <model>`).
+  # Example:
+  #   providers:
+  #     ext:
+  #       displayName: External Gateway
+  #       api: openai-completions
+  #       baseURL: https://api.example.com/v1
+  #       apiKeyEnv: EXTERNAL_API_KEY
+  #       models:
+  #         - id: gpt-5.4
+  providers: {}
+
+  # Built-in `web_search` and `web_fetch` provider routing (`@deepseek-ai/dsh-web`
+  # and `@deepseek-ai/dsh-web-deepseek-api`).
+  # - searchProvider: "" (auto: Messages search on deepseek-official, or
+  #   `deepseek-search-api` on external routes), `deepseek-search-api`, or
+  #   `deepseek-official`.
+  # - fetchProvider: "" (DSH default `http` anonymous fetcher), `http`, or
+  #   `deepseek-fetch-api` (DeepSeek's Markdown Fetch API).
+  # - deepseekApi.* overrides billing (`auto` | `api-key` | `account`) or pins
+  #   dedicated Search/Fetch base URLs (e.g. `https://api.deepseek.com/v1/tools`)
+  #   and credential env var names independently of `dsh.model`.
+  webTools:
+    searchProvider: ""
+    fetchProvider: ""
+    deepseekApi:
+      searchBilling: ""
+      fetchBilling: ""
+      searchBaseURL: ""
+      searchApiKeyEnv: ""
+      fetchBaseURL: ""
+      fetchApiKeyEnv: ""
+
+  # Optional extra Cordis profile overlay rows appended verbatim to overlay.yml.
+  extraPatch: []
 
 onebot:
   # This object becomes the inserted `onebot` plugin row in the profile overlay.

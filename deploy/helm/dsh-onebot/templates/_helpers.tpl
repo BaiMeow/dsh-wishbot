@@ -63,17 +63,70 @@ app.kubernetes.io/instance: {{ .Release.Name }}
       name: 'dsh-wishbot'
       config:
 {{ toYaml .Values.onebot.config | indent 8 }}
+{{- $providers := default (dict) .Values.dsh.providers }}
+{{- range $routeId, $profile := $providers }}
+    - id: {{ printf "llm-pi-ai-%s" ($routeId | replace "_" "-" | lower) | quote }}
+      name: '@deepseek-ai/dsh-llm-pi-ai/provider'
+      config:
+        provider: {{ $routeId | quote }}
+{{- range $k, $v := $profile }}
+{{- if ne $k "provider" }}
+{{ toYaml (dict $k $v) | indent 8 }}
+{{- end }}
+{{- end }}
+{{- end }}
 - id: agent-default-model
   name: '@deepseek-ai/dsh-agent-default-model'
   config:
     provider: {{ .Values.dsh.model.provider | quote }}
     model: {{ .Values.dsh.model.name | quote }}
+{{- if .Values.dsh.model.reasoningEffort }}
     reasoningEffort: {{ .Values.dsh.model.reasoningEffort | quote }}
+{{- end }}
 - id: llm-deepseek
   name: '@deepseek-ai/dsh-llm-deepseek-api-key'
   config:
-    apiKeyEnv: {{ .Values.dsh.model.apiKeyEnv | quote }}
+    apiKeyEnv: {{ .Values.dsh.model.apiKeyEnv | default "DEEPSEEK_API_KEY" | quote }}
 {{- if .Values.dsh.model.baseURL }}
     baseURL: {{ .Values.dsh.model.baseURL | quote }}
+{{- end }}
+{{- $wt := default (dict) .Values.dsh.webTools }}
+{{- $sp := default "" $wt.searchProvider }}
+{{- $fp := default "" $wt.fetchProvider }}
+{{- if or $sp $fp }}
+- id: web
+  name: '@deepseek-ai/dsh-web'
+  config:
+    fetchProvider: {{ default "http" $fp | quote }}
+{{- if $sp }}
+    searchProvider: {{ $sp | quote }}
+{{- end }}
+{{- end }}
+{{- $dsApi := default (dict) $wt.deepseekApi }}
+{{- if or $dsApi.searchBilling $dsApi.fetchBilling $dsApi.searchBaseURL $dsApi.searchApiKeyEnv $dsApi.fetchBaseURL $dsApi.fetchApiKeyEnv }}
+- id: web-deepseek-api
+  name: '@deepseek-ai/dsh-web-deepseek-api'
+  config:
+{{- if $dsApi.searchBilling }}
+    searchBilling: {{ $dsApi.searchBilling | quote }}
+{{- end }}
+{{- if $dsApi.fetchBilling }}
+    fetchBilling: {{ $dsApi.fetchBilling | quote }}
+{{- end }}
+{{- if $dsApi.searchBaseURL }}
+    searchBaseURL: {{ $dsApi.searchBaseURL | quote }}
+{{- end }}
+{{- if $dsApi.searchApiKeyEnv }}
+    searchApiKeyEnv: {{ $dsApi.searchApiKeyEnv | quote }}
+{{- end }}
+{{- if $dsApi.fetchBaseURL }}
+    fetchBaseURL: {{ $dsApi.fetchBaseURL | quote }}
+{{- end }}
+{{- if $dsApi.fetchApiKeyEnv }}
+    fetchApiKeyEnv: {{ $dsApi.fetchApiKeyEnv | quote }}
+{{- end }}
+{{- end }}
+{{- with .Values.dsh.extraPatch }}
+{{ toYaml . }}
 {{- end }}
 {{- end -}}

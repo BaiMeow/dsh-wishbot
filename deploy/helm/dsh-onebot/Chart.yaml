@@ -2,8 +2,8 @@ apiVersion: v2
 name: dsh-onebot
 description: Single-replica OneBot v11 bot on DeepSeek Harness with persistent sessions and workspace
 type: application
-version: 0.5.1
-appVersion: "0.5.1"
+version: 0.5.2
+appVersion: "0.5.2"
 home: https://github.com/BaiMeow/dsh-wishbot
 sources:
   - https://github.com/BaiMeow/dsh-wishbot
