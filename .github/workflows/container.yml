@@ -84,3 +84,50 @@ jobs:
             IMAGE_REVISION=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  chart:
+    needs: [test, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - name: Resolve chart metadata
+        run: |
+          CHART_REGISTRY="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts"
+          CHART_NAME=$(sed -n 's/^name:[[:space:]]*//p' deploy/helm/dsh-onebot/Chart.yaml | head -n1 | tr -d "\"'\r" | sed 's/[[:space:]]*$//')
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            CHART_VERSION="${GITHUB_REF_NAME#v}"
+            CHART_APP_VERSION="${CHART_VERSION}"
+          else
+            CHART_VERSION=$(sed -n 's/^version:[[:space:]]*//p' deploy/helm/dsh-onebot/Chart.yaml | head -n1 | tr -d "\"'\r" | sed 's/[[:space:]]*$//')
+            CHART_APP_VERSION=$(sed -n 's/^appVersion:[[:space:]]*//p' deploy/helm/dsh-onebot/Chart.yaml | head -n1 | tr -d "\"'\r" | sed 's/[[:space:]]*$//')
+          fi
+          CHART_PACKAGE="${RUNNER_TEMP}/charts/${CHART_NAME}-${CHART_VERSION}.tgz"
+          {
+            echo "CHART_REGISTRY=${CHART_REGISTRY}"
+            echo "CHART_NAME=${CHART_NAME}"
+            echo "CHART_VERSION=${CHART_VERSION}"
+            echo "CHART_APP_VERSION=${CHART_APP_VERSION}"
+            echo "CHART_PACKAGE=${CHART_PACKAGE}"
+          } >> "$GITHUB_ENV"
+      - name: Package and verify Helm chart
+        run: |
+          mkdir -p "${RUNNER_TEMP}/charts"
+          helm package deploy/helm/dsh-onebot \
+            --version "${CHART_VERSION}" \
+            --app-version "${CHART_APP_VERSION}" \
+            --destination "${RUNNER_TEMP}/charts"
+          test -f "${CHART_PACKAGE}"
+          helm show chart "${CHART_PACKAGE}"
+          helm template ci-test "${CHART_PACKAGE}" -f .github/helm-ci-values.yaml > /dev/null
+      - name: Login to GHCR
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GITHUB_TOKEN" | helm registry login ghcr.io --username "${{ github.actor }}" --password-stdin
+      - name: Push Helm chart to GHCR OCI
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+        run: helm push "${CHART_PACKAGE}" "oci://${CHART_REGISTRY}"

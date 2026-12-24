@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 #
 # Build from the repository root:
-#   docker build -f deploy/Dockerfile -t dsh-onebot:0.5.0 .
+#   docker build -f deploy/Dockerfile -t dsh-onebot:0.5.1 .
 #
 # The runtime image contains:
 #   - the @deepseek-ai/dsh CLI at the version required by the plugin;
@@ -14,7 +14,7 @@
 # workspace (mounted at /workspace) is independent and can use its own PVC.
 
 ARG NODE_IMAGE=docker.io/library/node:24.22.3-trixie
-ARG APP_VERSION=0.5.0
+ARG APP_VERSION=0.5.1
 ARG DSH_VERSION=0.3.0-rc.2
 ARG PNPM_VERSION=10.15.1
 
@@ -50,7 +50,7 @@ COPY dsh-onebot/ ./
 
 FROM ${NODE_IMAGE}
 
-ARG APP_VERSION=0.5.0
+ARG APP_VERSION=0.5.1
 ARG DSH_VERSION
 ARG IMAGE_REVISION=unknown
 

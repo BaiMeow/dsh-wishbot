@@ -7,7 +7,7 @@
 - `deploy/scripts/`：容器入口、DSH Web 入口、TCP relay 和 Kubernetes 探针；
 - `deploy/helm/dsh-onebot/`：单副本 Deployment、两个 PVC、Web/OneBot Service 和配置 overlay；
 - `deploy/onebot.overlay.patch.yml`：镜像默认的独立运行配置（环境变量驱动）；
-- `.github/workflows/container.yml`：测试、Helm lint，以及构建并推送 GHCR 镜像的 CI。
+- `.github/workflows/container.yml`：测试、Helm lint/打包验证，以及构建推送 GHCR 容器镜像与 Helm OCI Chart 的 CI。
 
 ## 先把结论说清楚
 
@@ -56,6 +56,29 @@ docker build \
 
 如果需要其他 DSH 版本，同步修改 Dockerfile 的 `DSH_VERSION`、`dsh-onebot/package.json` 中 `@deepseek-ai/dsh-tools` 的版本，以及插件 `engines.dsh`，并重新运行插件测试。不要只改镜像标签。
 
+## Helm OCI Chart
+
+GHCR OCI Chart 地址：
+
+```text
+oci://ghcr.io/baimeow/charts/dsh-onebot
+```
+
+`.github/workflows/container.yml` 中的 `chart` job 会在 `test` 与 `image` 成功后打包并验证 `deploy/helm/dsh-onebot`：
+
+- 推送 `vX.Y.Z` tag 时，以 `X.Y.Z` 作为 Chart `version` 和 `appVersion`（与刚推送的容器镜像标签一致），并通过 `helm push` 发布到 `oci://ghcr.io/baimeow/charts/dsh-onebot`；
+- 手动触发 `workflow_dispatch` 时，按 `Chart.yaml` 中的 `version` / `appVersion` 打包并推送；
+- PR 和普通 `main` 提交只执行 `helm package`、`helm show chart` 和 `helm template` 校验，不覆盖已发布的 SemVer Chart；
+- 推送使用内置 `GITHUB_TOKEN`（`packages: write`），不需要额外仓库 Secret；首次发布后如果 GHCR 包默认私有，需在 GitHub Packages 设置中设为公开，或部署前执行 `helm registry login ghcr.io`。
+
+如需本地手动打包并推送到 GHCR 或其他 OCI 仓库：
+
+```sh
+helm package deploy/helm/dsh-onebot
+echo "$GHCR_TOKEN" | helm registry login ghcr.io --username <github-user> --password-stdin
+helm push dsh-onebot-0.5.1.tgz oci://ghcr.io/baimeow/charts
+```
+
 ## Kubernetes 部署
 
 ### 1. 准备 values（含 Secret）
@@ -79,7 +102,7 @@ chart 默认 values **不包含个人 QQ 号、密钥或私有网关地址**：
 ```yaml
 image:
   repository: ghcr.io/baimeow/dsh-wishbot
-  # 留空默认使用 Chart.appVersion（例如 "0.5.0"）
+  # 留空默认使用 Chart.appVersion（例如 "0.5.1"）
   tag: ""
 
 secret:
@@ -127,12 +150,28 @@ persistence:
 
 ### 2. 安装
 
+直接从 GHCR OCI Chart 安装（推荐使用固定版本号）：
+
+```sh
+helm upgrade --install atri oci://ghcr.io/baimeow/charts/dsh-onebot \
+  --version 0.5.1 \
+  --namespace dsh-bot \
+  --create-namespace \
+  -f my-values.yaml
+```
+
+或从本地克隆的仓库目录安装：
+
 ```sh
 helm upgrade --install atri deploy/helm/dsh-onebot \
   --namespace dsh-bot \
   --create-namespace \
   -f my-values.yaml
+```
 
+查看部署状态与日志：
+
+```sh
 kubectl -n dsh-bot rollout status deployment/atri-dsh-onebot
 kubectl -n dsh-bot logs deployment/atri-dsh-onebot -c dsh -f
 ```

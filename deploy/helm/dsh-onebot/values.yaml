@@ -2,7 +2,7 @@
 # to GHCR; override this for another registry.
 image:
   repository: ghcr.io/baimeow/dsh-wishbot
-  # Leave empty to use Chart.appVersion (e.g. "0.5.0").
+  # Leave empty to use Chart.appVersion (e.g. "0.5.1").
   tag: ""
   pullPolicy: IfNotPresent
 imagePullSecrets: []

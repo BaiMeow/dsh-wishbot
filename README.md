@@ -43,6 +43,7 @@
 - 代码仓库：<https://github.com/BaiMeow/dsh-wishbot>
 - npm 插件包：`dsh-wishbot`
 - 镜像仓库：`ghcr.io/baimeow/dsh-wishbot`（由 `.github/workflows/container.yml` 在 `main`、`v*` tag 或手动触发时构建推送）
+- Helm OCI Chart：`oci://ghcr.io/baimeow/charts/dsh-onebot`（由 `.github/workflows/container.yml` 在 `v*` tag 或手动触发时打包推送）
 - 真实的 QQ 号、私有网关地址等本地配置放在被 `.gitignore` 忽略的 `deploy/values.local.yaml`；仓库只提交占位符，API key/OneBot token 通过 Kubernetes Secret 注入，不进入 Git 或镜像。
 
 ## 测试
