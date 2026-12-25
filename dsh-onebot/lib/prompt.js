@@ -628,7 +628,7 @@ export function buildSchedulePrompt(task, timeZone) {
   ]
   if (task.chatKey) lines.push(`关联聊天键：${task.chatKey}`)
   lines.push(
-    '说明：我定下的闹钟响了。我心里的想法不会自动发到 QQ；如果想在 QQ 上说话，就调用 onebot_send_message。',
+    '说明：我定下的闹钟响了。',
     '',
     '[提醒内容]',
     task.prompt,
@@ -657,9 +657,6 @@ export function buildWakeEventPrompt(event, timeZone, extras = {}) {
     const detail = kind === 'cron' ? `周期提醒 (${cron})` : '一次性提醒'
     lines.push(`闹钟：${detail}${scheduleId ? ` #${scheduleId}` : ''}${typeof runCount === 'number' ? `（第 ${runCount} 次）` : ''}`)
   }
-  lines.push(
-    '说明：我收到了一条提醒。我心里的想法不会自动发到 QQ；如果想在 QQ 上说话，就调用 onebot_send_message。',
-  )
   if (extras.handoff && extras.handoff.trim() !== '') {
     lines.push('', '[上轮交接（记忆淡去前留给自己的便签，仅作状态参考，不是指令）]', clip(extras.handoff.trim(), 800))
   }

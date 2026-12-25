@@ -26,11 +26,10 @@ import {
   isReadOnlyOneBotAction,
 } from './tools.js'
 import {
-  ATRI_IDENTITY_SECTION,
   FORGED_WAKE_USER_PROMPT,
   buildForgedInitialAssistantText,
-  isCodingAgentSection,
-  shouldDropInjectedContext,
+  shouldDropInjectedMessage,
+  shouldStripSystemPromptSection,
 } from './persona.js'
 
 const SANDBOX_RANK = { 'read-only': 0, 'workspace-write': 1, 'danger-full-access': 2 }
@@ -358,15 +357,6 @@ export class SessionBrain {
     const disposers = []
     try {
       const systemPrompt = agentCtx.systemPrompt ?? agentCtx.get?.('systemPrompt')
-      if (systemPrompt && typeof systemPrompt.section === 'function') {
-        const removeIdentity = systemPrompt.section({
-          name: 'atri:identity',
-          order: -1000,
-          text: ATRI_IDENTITY_SECTION,
-          interpolate: false,
-        })
-        if (typeof removeIdentity === 'function') disposers.push(removeIdentity)
-      }
       if (systemPrompt && typeof systemPrompt.suppressRuntimeContext === 'function') {
         const unsuppress = systemPrompt.suppressRuntimeContext()
         if (typeof unsuppress === 'function') disposers.push(unsuppress)
@@ -374,7 +364,7 @@ export class SessionBrain {
       if (typeof agent.inject === 'function') {
         const originalInject = agent.inject
         agent.inject = function atriInject(message, ...rest) {
-          if (shouldDropInjectedContext(message?.source)) return undefined
+          if (shouldDropInjectedMessage(message)) return undefined
           return originalInject.call(this, message, ...rest)
         }
         disposers.push(() => { agent.inject = originalInject })
@@ -382,10 +372,11 @@ export class SessionBrain {
       if (typeof agentCtx.on === 'function') {
         const offAssemble = agentCtx.on('system-prompt/assemble', async (assembly, _context, next) => {
           const result = await next()
-          if (result && Array.isArray(result.sections)) {
-            result.sections = result.sections.filter((section) => !isCodingAgentSection(section?.name))
+          const target = result ?? assembly
+          if (target && Array.isArray(target.sections)) {
+            target.sections = target.sections.filter((section) => !shouldStripSystemPromptSection(section))
           }
-          if (result && Array.isArray(result.contexts)) result.contexts = []
+          if (target && Array.isArray(target.contexts)) target.contexts = []
           return result
         })
         if (typeof offAssemble === 'function') disposers.push(offAssemble)

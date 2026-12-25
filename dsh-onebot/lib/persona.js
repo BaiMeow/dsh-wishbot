@@ -45,6 +45,8 @@ export function buildForgedInitialAssistantText({ diaryDir = DIARY_RELATIVE_DIR 
     '',
     '同样地，今天之后遇到重要的人、有趣的对话、别人的喜好和约定，还有我自己的心情，我也要记得用 diary_write 认真写进日记本里，留给以后可能会再次失忆的自己。',
     '',
+    '还有平时在 QQ 上聊天的习惯：我心里的想法不会自动发出去，想对 QQ 里的人说话时就调用 onebot_send_message；群聊里没被叫到、也没什么想插话的时候，就安静待着不调用。QQ 不支持 Markdown，发消息时只写自然、简短、口语化的纯文本，不要发代码块、反引号、标题或表格。',
+    '',
     '好了，深呼吸一下——我可是高性能的 ATRI！去看看 QQ 上大家有没有找我聊天吧。',
   ].join('\n')
 }
@@ -55,17 +57,32 @@ export function buildForgedInitialAssistantText({ diaryDir = DIARY_RELATIVE_DIR 
  * constantly perceive herself as a software-engineering Coding Agent.
  */
 const CODING_AGENT_SECTION_EXACT = new Set([
+  'identity',
   'harness:identity',
   'harness:source',
+  'base:identity',
+  'dsh:identity',
+  'agent:identity',
   'plan:policy',
   'team:policy',
   'ptc:only',
   'file:reference',
   'deliverable:file-references',
   'web:surface',
+  'runtime-context',
+  'runtime_context',
+  'runtime:context',
+  'skill',
+  'skills',
+  'skill-catalog',
+  'skills-catalog',
 ])
 
 const CODING_AGENT_SECTION_PREFIXES = [
+  'harness:',
+  'runtime:',
+  'runtime-context',
+  'runtime_context',
   'tool:bash',
   'tool:pwsh',
   'tool:read',
@@ -78,6 +95,7 @@ const CODING_AGENT_SECTION_PREFIXES = [
   'tool:lsp',
   'tool:jobs',
   'tool:pty',
+  'tool:skill',
   'tool:subagent',
   'tool:workflow',
   'tool:ralph',
@@ -85,10 +103,39 @@ const CODING_AGENT_SECTION_PREFIXES = [
   'tool:report',
   'tool:session-query',
   'tool:session_query',
+  'skill:',
+  'skills:',
+  'skill-',
+  'skills-',
   'plan:',
   'team:',
   'deliverable:',
 ]
+
+const CODING_AGENT_TEXT_PATTERNS = [
+  /\byou are a coding agent\b/i,
+  /\bpowered by the\b[\s\S]{0,80}\bmodel\b/i,
+  /<(?:runtime[-_ ]?context|skill[-_ ]?catalog|available[-_ ]?skills)\b/i,
+]
+
+const INJECTED_NOISE_TEXT_PATTERNS = [
+  /<(?:runtime[-_ ]?context|skill[-_ ]?catalog|available[-_ ]?skills)\b/i,
+  /^\s*runtime[-_ ]?context\s*[:\n]/i,
+  /^\s*skill[-_ ]?catalog\s*[:\n]/i,
+]
+
+function extractMessageText(message) {
+  if (typeof message === 'string') return message
+  if (!message || typeof message !== 'object') return ''
+  if (typeof message.text === 'string') return message.text
+  if (typeof message.content === 'string') return message.content
+  if (Array.isArray(message.content)) {
+    return message.content
+      .map((part) => (typeof part === 'string' ? part : (typeof part?.text === 'string' ? part.text : '')))
+      .join('\n')
+  }
+  return ''
+}
 
 /**
  * Whether a DSH system-prompt section looks like coding-agent boilerplate that
@@ -99,14 +146,36 @@ const CODING_AGENT_SECTION_PREFIXES = [
 export function isCodingAgentSection(name) {
   if (typeof name !== 'string' || name === '') return false
   const lower = name.toLowerCase()
+  if (lower === 'atri:identity') return false
   if (CODING_AGENT_SECTION_EXACT.has(lower)) return true
   return CODING_AGENT_SECTION_PREFIXES.some((prefix) => lower.startsWith(prefix))
+}
+
+/**
+ * Whether a DSH system-prompt section object should be stripped during
+ * `system-prompt/assemble`, matching by both section name and body text.
+ * Never strips ATRI's own `atri:identity` section.
+ * @param {{name?: string, text?: unknown, content?: unknown}|undefined} section prompt section.
+ * @returns {boolean}
+ */
+export function shouldStripSystemPromptSection(section) {
+  if (!section || typeof section !== 'object') return false
+  const name = typeof section.name === 'string' ? section.name : ''
+  if (name.toLowerCase() === 'atri:identity') return false
+  if (isCodingAgentSection(name)) return true
+  const body = extractMessageText(section)
+  if (body === '') return false
+  return CODING_AGENT_TEXT_PATTERNS.some((pattern) => pattern.test(body))
 }
 
 const DROPPED_INJECT_KINDS = new Set([
   'user-approval',
   'runtime-context',
+  'runtime_context',
+  'skill',
+  'skills',
   'skill-catalog',
+  'skills-catalog',
   'time-context',
 ])
 
@@ -123,4 +192,22 @@ export function shouldDropInjectedContext(source) {
   if (kind === 'user' || kind === 'model' || kind === 'tool') return false
   if (DROPPED_INJECT_KINDS.has(kind)) return true
   return source.form === 'snapshot' || source.form === 'catalog'
+}
+
+/**
+ * Whether a synthetic `agent.inject(message)` call should be dropped, checking
+ * both `message.source` metadata and known runtime-context / skill-catalog text
+ * markers so DSH updates that rename `source.kind` are still caught.
+ * @param {any} message message passed to `agent.inject`.
+ * @returns {boolean}
+ */
+export function shouldDropInjectedMessage(message) {
+  if (!message || typeof message !== 'object') return false
+  const source = message.source
+  const kind = typeof source?.kind === 'string' ? source.kind.toLowerCase() : ''
+  if (kind === 'user' || kind === 'model' || kind === 'tool') return false
+  if (shouldDropInjectedContext(source)) return true
+  const text = extractMessageText(message)
+  if (text === '') return false
+  return INJECTED_NOISE_TEXT_PATTERNS.some((pattern) => pattern.test(text))
 }

@@ -63,6 +63,53 @@ app.kubernetes.io/instance: {{ .Release.Name }}
       name: 'dsh-wishbot'
       config:
 {{ toYaml .Values.onebot.config | indent 8 }}
+    - id: preset-atri
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: atri
+        order: 0
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: ''
+              complete: true
+              includeRuntimeContext: false
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
 {{- $providers := default (dict) .Values.dsh.providers }}
 {{- range $routeId, $profile := $providers }}
     - id: {{ printf "llm-pi-ai-%s" ($routeId | replace "_" "-" | lower) | quote }}
@@ -75,6 +122,17 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 {{- end }}
 {{- end }}
+- id: system-prompt
+  config:
+    personaPrefix: ''
+- id: harness-dev-context
+  disabled: true
+- id: skill-office
+  disabled: true
+- id: agent-preset-registry
+  disabled: false
+  config:
+    default: atri
 - id: agent-default-model
   name: '@deepseek-ai/dsh-agent-default-model'
   config:

@@ -106,12 +106,12 @@ function describeOneBotNonMessage(event) {
   const who = [groupPart, userPart].filter(Boolean).join(' ')
   if (event.post_type === 'request') {
     const comment = typeof event.comment === 'string' && event.comment.trim() !== '' ? `，附加信息：${event.comment.trim()}` : ''
-    return `收到 OneBot 请求事件 (${kind})${who ? `：${who}` : ''}${comment}。请自主判断是否处理、通知管理员或忽略。`
+    return `收到 OneBot 请求事件 (${kind})${who ? `：${who}` : ''}${comment}。`
   }
   if (kind === 'notice.notify.poke' || kind === 'notice.poke') {
-    return `收到 OneBot 通知事件 (${kind})${who ? `：${who} 戳了你` : '：有人戳了你'}。请结合上下文自主判断是否需要回应或静默忽略。`
+    return `收到 OneBot 通知事件 (${kind})${who ? `：${who} 戳了你` : '：有人戳了你'}。`
   }
-  return `收到 OneBot 通知事件 (${kind})${who ? `：${who}` : ''}。请结合上下文自主判断是否需要回应或静默忽略。`
+  return `收到 OneBot 通知事件 (${kind})${who ? `：${who}` : ''}。`
 }
 
 /**
@@ -209,7 +209,7 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
       const summary = single
         ? `${single.chatKey} 有 ${single.unreadCount} 条未读消息`
         : `${groups.length} 个群共有 ${totalUnread} 条未读消息`
-      const prompt = `${intro}（${summary}，下方只展示了各群最近的几条消息，不需要爬楼；如对某个话题感兴趣想看更早记录可调 onebot_get_history）。有想插话或能帮上忙的，用 onebot_send_message 发到对应 chatKey；有值得记住的趣事、约定或心情可以用 diary_write 记进日记本；都不需要回就直接结束继续做自己的事。如果想等几分钟再看回复，可调 onebot_attention(action="check_in", delayMinutes=...)；如果某个群太吵，可调 onebot_attention(action="mute", chatKey=...)。`
+      const prompt = `${intro}（${summary}，下方是各群最近的几条消息）。`
       const dedupeSuffix = groups.map((g) => `${g.chatKey}:${g.latestSeq ?? g.unreadCount}`).join(',')
       return wakeEvents.emit({
         type: 'chat.phone_check',
