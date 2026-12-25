@@ -245,10 +245,10 @@ test('OneBot tools support tool-based replies, silence, non-admin isolation, and
     const deleted = await byName.get(ONEBOT_SCHEDULE_DELETE_TOOL).execute({ id: created.task.id }, {})
     assert.equal(deleted.deleted, true)
 
-    // Schedule prompt renders cleanly
+    // Schedule prompt renders cleanly without suggesting tool calls
     const promptText = buildSchedulePrompt(created.task, 'Asia/Shanghai')
     assert.match(promptText, /\[定时任务触发\]/)
-    assert.match(promptText, /onebot_send_message/)
+    assert.doesNotMatch(promptText, /onebot_send_message/)
     assert.match(promptText, /group:100/)
 
     scheduler.stop()

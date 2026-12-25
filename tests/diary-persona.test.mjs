@@ -234,10 +234,10 @@ test('SessionBrain seeds forged ATRI initial output on new sessions and strips c
     assert.match(forgedText, /老化|模糊|失忆/)
     assert.ok(forgedText.includes(DIARY_RELATIVE_DIR))
 
-    // Persona section registered and coding-agent sections filtered out
-    assert.equal(registeredSections.length, 1)
-    assert.equal(registeredSections[0].name, 'atri:identity')
-    assert.equal(registeredSections[0].text, ATRI_IDENTITY_SECTION)
+    assert.match(forgedText, /onebot_send_message/)
+
+    // Persona lives only in the forged assistant message (no system section registered)
+    assert.equal(registeredSections.length, 0)
     assert.equal(typeof assembleHandler, 'function')
     const filtered = await assembleHandler(
       {},
