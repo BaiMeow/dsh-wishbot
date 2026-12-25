@@ -238,8 +238,6 @@ export function normalizeConfig(input) {
   }
   const events = {
     selfHealHandlers: booleanValue(eventsRaw.selfHealHandlers, true, 'events.selfHealHandlers'),
-    bridgeNotice: booleanValue(eventsRaw.bridgeNotice, false, 'events.bridgeNotice'),
-    bridgeRequest: booleanValue(eventsRaw.bridgeRequest, false, 'events.bridgeRequest'),
     phoneCheckEnabled: booleanValue(eventsRaw.phoneCheckEnabled, false, 'events.phoneCheckEnabled'),
     checkMinMinutes,
     checkMaxMinutes,

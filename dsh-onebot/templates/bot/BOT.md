@@ -161,7 +161,8 @@ const next = await ctx.state.update('my-counter', 0, (current) => current + 1)
        }
      })
 
-     // 监听 OneBot notice / request 事件（如戳一戳、新人入群、撤回、好友/加群申请）
+     // 监听并可拦截 OneBot notice / request 事件（如戳一戳、新人入群、撤回、表情赞、好友/加群申请）
+     // 返回 true、调用 intercept() 或调用 wake() 都会阻止宿主继续默认唤醒 LLM
      bot.onOneBotEvent('notice.group_increase', (event, { wake }) => {
        void wake({
          type: 'onebot.welcome',
@@ -169,6 +170,9 @@ const next = await ctx.state.update('my-counter', 0, (current) => current + 1)
          prompt: `新成员 ${event.user_id} 加入了群 ${event.group_id}，请发送简短欢迎语。`,
        })
      })
+
+     // 也可以直接拦截忽略不需要唤醒的通知
+     bot.onOneBotEvent('notice.group_recall', () => true)
    }
    ```
 2. **消息处理器内触发**：在 `handle(ctx)` 中调用 `await ctx.wake({ type: 'followup', prompt: '...', delaySeconds: 300 })`（自动继承当前 `chatKey`）。
@@ -234,7 +238,7 @@ export default {
 ## 限制与安全
 
 - 处理器是在 DSH 宿主进程中执行的普通 Node.js ESM 代码，不是沙箱代码；其文件/网络访问能力不受会话沙箱限制。仍应通过 `allowedChats` / `llm.allowedChats` / `llm.allowedUsers` 控制入口，并确保 `admins` 仅包含可信 QQ。
-- 处理器的 `match`/`handle` 仅接收 OneBot `message` 事件；`notice` 与 `request` 事件可在 `setup(bot)` 中通过 `bot.onOneBotEvent(filter, fn)` 监听。
+- 处理器的 `match`/`handle` 仅接收 OneBot `message` 事件；`notice` 与 `request` 事件同样会先经过 `setup(bot)` 中注册的 `bot.onOneBotEvent(filter, fn)`（返回 `true`、调用 `intercept()` 或 `wake()` 可拦截默认唤醒 LLM，未拦截的事件才继续交给 LLM）。
 - `onebot_send_message` 发送纯文本时超长会自动分片，也支持通过 `segments` 发送富媒体消息段；代码处理器可通过 `ctx.reply([...])` 或 `ctx.actions.call` 发送。
 - 热重载仅针对 `bot/handlers/` 顶层的 `.mjs` 文件。若修改了 `dsh-onebot/` 宿主源码，需要在 DSH 中重新加载插件或重启服务。
 - 处理器通过相对路径导入的其它模块（例如 `bot/lib/` 下的辅助模块）由 Node 模块缓存持有；修改这些被导入的辅助模块不会触发热重载，需要修改入口处理器或重启 DSH 才生效。

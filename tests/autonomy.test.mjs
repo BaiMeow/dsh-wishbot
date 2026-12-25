@@ -240,8 +240,6 @@ export function setup(bot) {
       context: { memoryEnabled: true },
       events: {
         selfHealHandlers: true,
-        bridgeNotice: false,
-        bridgeRequest: true,
         phoneCheckEnabled: true,
         checkMinMinutes: 60,
         checkMaxMinutes: 90,
@@ -334,7 +332,7 @@ export function setup(bot) {
     })
     assert.ok(await waitFor(() => dispatchedPrompts.some((p) => p.includes('欢迎新成员 30001'))))
 
-    // 5. Request event bridged automatically via events.bridgeRequest=true
+    // 5. Request event bridged automatically when not intercepted by a handler
     await runtime.handleEvent({
       post_type: 'request',
       request_type: 'friend',

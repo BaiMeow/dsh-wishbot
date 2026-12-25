@@ -144,8 +144,6 @@ onebot:
       memoryMaxChars: 1500
     events:
       selfHealHandlers: true
-      bridgeNotice: false
-      bridgeRequest: false
       phoneCheckEnabled: false
       checkMinMinutes: 30
       checkMaxMinutes: 180

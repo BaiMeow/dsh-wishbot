@@ -17,7 +17,7 @@ import { DiaryStore } from './diary.js'
 import { WakeEventManager } from './events.js'
 import { HandlerEngine, serializeError } from './handlers.js'
 import { SessionBrain } from './llm.js'
-import { normalizeSegments, oneBotId, parseIncomingEvent, segmentToDisplay, splitText } from './onebot.js'
+import { normalizeSegments, oneBotEventPath, oneBotId, parseIncomingEvent, segmentToDisplay, shouldBridgeNoticeEvent, splitText } from './onebot.js'
 import { RecentHistory, buildApprovedPrompt, buildFallbackPrompt, buildHandoffPrompt, buildWakeEventPrompt } from './prompt.js'
 import { ScheduleManager, nextCronTime, parseCronExpression } from './scheduler.js'
 import { JsonState } from './state.js'
@@ -85,25 +85,6 @@ function outgoingText(content) {
     .join('')
 }
 
-function oneBotEventPath(event) {
-  const postType = typeof event?.post_type === 'string' ? event.post_type : ''
-  if (postType === 'notice') {
-    const noticeType = typeof event.notice_type === 'string' ? event.notice_type : ''
-    const subType = typeof event.sub_type === 'string' ? event.sub_type : ''
-    return [postType, noticeType, subType].filter(Boolean)
-  }
-  if (postType === 'request') {
-    const requestType = typeof event.request_type === 'string' ? event.request_type : ''
-    const subType = typeof event.sub_type === 'string' ? event.sub_type : ''
-    return [postType, requestType, subType].filter(Boolean)
-  }
-  if (postType === 'message') {
-    const messageType = typeof event.message_type === 'string' ? event.message_type : ''
-    return [postType, messageType].filter(Boolean)
-  }
-  return postType ? [postType] : []
-}
-
 function matchesOneBotFilter(event, filter) {
   if (filter === undefined || filter === null || filter === '*') return true
   if (typeof filter === 'function') return Boolean(filter(event))
@@ -126,6 +107,9 @@ function describeOneBotNonMessage(event) {
   if (event.post_type === 'request') {
     const comment = typeof event.comment === 'string' && event.comment.trim() !== '' ? `，附加信息：${event.comment.trim()}` : ''
     return `收到 OneBot 请求事件 (${kind})${who ? `：${who}` : ''}${comment}。请自主判断是否处理、通知管理员或忽略。`
+  }
+  if (kind === 'notice.notify.poke' || kind === 'notice.poke') {
+    return `收到 OneBot 通知事件 (${kind})${who ? `：${who} 戳了你` : '：有人戳了你'}。请结合上下文自主判断是否需要回应或静默忽略。`
   }
   return `收到 OneBot 通知事件 (${kind})${who ? `：${who}` : ''}。请结合上下文自主判断是否需要回应或静默忽略。`
 }
@@ -1105,34 +1089,51 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
       const chatKey = event.group_id !== undefined && event.group_id !== null && String(event.group_id) !== ''
         ? `group:${event.group_id}`
         : (event.user_id !== undefined && event.user_id !== null && String(event.user_id) !== '' ? `private:${event.user_id}` : undefined)
+      if (chatKey && !chatAllowed(config.allowedChats, chatKey)) return
+      let intercepted = false
       const listenerCtx = {
         actions: actionHelpers(connection),
         chatKey,
-        wake: (input) => createEventHelpers('onebot', chatKey).emit(input),
+        intercept: () => { intercepted = true },
+        wake: (input) => {
+          intercepted = true
+          return createEventHelpers('onebot', chatKey).emit(input)
+        },
       }
       for (const entry of [...onebotListeners]) {
         if (!matchesOneBotFilter(event, entry.filter)) continue
-        Promise.resolve()
-          .then(() => entry.fn(event, listenerCtx))
-          .catch((error) => {
-            logger.warn(`[onebot] onOneBotEvent listener in "${entry.file}" failed: ${error?.message ?? error}`)
-          })
+        try {
+          const result = await entry.fn(event, listenerCtx)
+          if (result === true || result?.handled === true) {
+            intercepted = true
+          }
+        } catch (error) {
+          logger.warn(`[onebot] onOneBotEvent listener in "${entry.file}" failed: ${error?.message ?? error}`)
+        }
+        if (intercepted) {
+          debug(`[onebot] OneBot ${oneBotEventPath(event).join('.')} intercepted by listener in "${entry.file}"`)
+          return
+        }
       }
-      const shouldBridge = (event.post_type === 'notice' && config.events.bridgeNotice)
-        || (event.post_type === 'request' && config.events.bridgeRequest)
-      if (shouldBridge && config.llm.enabled && (!chatKey || chatAllowed(config.allowedChats, chatKey))) {
-        const eventPath = oneBotEventPath(event).join('.')
-        void wakeEvents.emit({
-          type: `onebot.${eventPath}`,
-          name: `OneBot ${eventPath}`,
-          source: 'onebot',
-          chatKey,
-          prompt: describeOneBotNonMessage(event),
-          payload: event,
-        }).catch((error) => {
-          logger.warn(`[onebot] failed to bridge OneBot ${eventPath} event: ${error?.message ?? error}`)
-        })
+      if (!config.llm.enabled || (chatKey && !chatAllowed(config.llm.allowedChats, chatKey))) return
+      const eventPath = oneBotEventPath(event).join('.')
+      if (event.post_type === 'notice') {
+        const decision = shouldBridgeNoticeEvent(event, lastSelfId)
+        if (!decision.bridge) {
+          debug(`[onebot] skipped bridging notice event ${eventPath} (${decision.reason})`)
+          return
+        }
       }
+      void wakeEvents.emit({
+        type: `onebot.${eventPath}`,
+        name: `OneBot ${eventPath}`,
+        source: 'onebot',
+        chatKey,
+        prompt: describeOneBotNonMessage(event),
+        payload: event,
+      }).catch((error) => {
+        logger.warn(`[onebot] failed to bridge OneBot ${eventPath} event: ${error?.message ?? error}`)
+      })
       return
     }
     if (event.post_type !== 'message') return

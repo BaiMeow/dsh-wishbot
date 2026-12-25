@@ -42,8 +42,6 @@ export const Config = Schema.object({
   }).description('Context buffering, delta injection, rotation, and optional memory settings.').volatile(),
   events: Schema.object({
     selfHealHandlers: Schema.boolean().description('Automatically emit a wake event when background handler hot-reload encounters load/setup errors.'),
-    bridgeNotice: Schema.boolean().description('Bridge incoming OneBot notice events (pokes, recalls, member join/leave, etc.) into the wake-up event bus.'),
-    bridgeRequest: Schema.boolean().description('Bridge incoming OneBot friend/group request events into the wake-up event bus.'),
     phoneCheckEnabled: Schema.boolean().description('Follow a self-paced personal rhythm: ignore routine group noise and glance at unread group messages together once every checkMinMinutes..checkMaxMinutes (zero tokens when nothing is unread).'),
     checkMinMinutes: Schema.number().min(1).max(720).step(1).description('Minimum minutes between self-paced phone checks (default 30).'),
     checkMaxMinutes: Schema.number().min(1).max(1440).step(1).description('Maximum minutes between self-paced phone checks (default 180).'),
