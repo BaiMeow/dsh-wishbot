@@ -1,6 +1,6 @@
 {
   "name": "dsh-wishbot",
-  "version": "0.6.5",
+  "version": "0.6.6",
   "description": "OneBot v11 bridge for DSH: workspace code handlers first, persistent DSH session as the self-programming fallback",
   "keywords": [
     "dsh",
