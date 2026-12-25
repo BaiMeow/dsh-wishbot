@@ -310,24 +310,6 @@ export function splitText(text, maxChars) {
 }
 
 /**
- * High-noise ambient notice event paths that should not wake the LLM
- * automatically when no `onOneBotEvent` listener intercepts them.
- * Code handlers registered via `onOneBotEvent` run first and still receive all events.
- */
-export const NOISY_ONEBOT_NOTICES = new Set([
-  'notice.group_msg_emoji_like',
-  'notice.reaction',
-  'notice.message_reactions_updated',
-  'notice.notify.input_status',
-  'notice.notify.lucky_king',
-  'notice.notify.honor',
-  'notice.notify.title',
-  'notice.notify.profile_like',
-  'notice.group_card',
-  'notice.essence',
-])
-
-/**
  * Build the dot-separated path segments for a OneBot event.
  * @param {any} event raw OneBot event.
  * @returns {string[]}
@@ -349,43 +331,5 @@ export function oneBotEventPath(event) {
     return [postType, messageType].filter(Boolean)
   }
   return postType ? [postType] : []
-}
-
-/**
- * Decide whether a OneBot notice event should be bridged into the LLM wake-up
- * bus. Filters out:
- * - Pokes not directed at the bot (or echoed from the bot itself).
- * - High-noise ambient notices such as emoji reactions, input status, lucky
- *   king, group honors/titles, profile likes, card changes, and essence marks.
- *
- * @param {any} event raw OneBot notice event.
- * @param {string | number} [fallbackSelfId] last observed bot QQ id.
- * @returns {{ bridge: boolean, reason?: string }}
- */
-export function shouldBridgeNoticeEvent(event, fallbackSelfId) {
-  if (!event || typeof event !== 'object' || event.post_type !== 'notice') {
-    return { bridge: false, reason: 'not_notice' }
-  }
-  const eventPath = oneBotEventPath(event).join('.')
-  if (NOISY_ONEBOT_NOTICES.has(eventPath)) {
-    return { bridge: false, reason: 'noisy_notice' }
-  }
-  if (eventPath === 'notice.notify.poke' || eventPath === 'notice.poke') {
-    const selfId = asText(event.self_id ?? fallbackSelfId)
-    const userId = asText(event.user_id)
-    const targetId = asText(event.target_id)
-    const hasGroup = event.group_id !== undefined && event.group_id !== null && asText(event.group_id) !== ''
-    if (selfId !== '' && userId === selfId) {
-      return { bridge: false, reason: 'self_poke' }
-    }
-    if (hasGroup) {
-      if (selfId === '' || targetId !== selfId) {
-        return { bridge: false, reason: 'poke_not_at_bot' }
-      }
-    } else if (targetId !== '' && selfId !== '' && targetId !== selfId) {
-      return { bridge: false, reason: 'poke_not_at_bot' }
-    }
-  }
-  return { bridge: true }
 }
 

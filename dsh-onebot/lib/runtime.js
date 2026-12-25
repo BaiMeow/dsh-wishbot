@@ -17,7 +17,7 @@ import { DiaryStore } from './diary.js'
 import { WakeEventManager } from './events.js'
 import { HandlerEngine, serializeError } from './handlers.js'
 import { SessionBrain } from './llm.js'
-import { normalizeSegments, oneBotEventPath, oneBotId, parseIncomingEvent, segmentToDisplay, shouldBridgeNoticeEvent, splitText } from './onebot.js'
+import { normalizeSegments, oneBotEventPath, oneBotId, parseIncomingEvent, segmentToDisplay, splitText } from './onebot.js'
 import { RecentHistory, buildApprovedPrompt, buildFallbackPrompt, buildHandoffPrompt, buildWakeEventPrompt } from './prompt.js'
 import { ScheduleManager, nextCronTime, parseCronExpression } from './scheduler.js'
 import { JsonState } from './state.js'
@@ -1117,13 +1117,6 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
       }
       if (!config.llm.enabled || (chatKey && !chatAllowed(config.llm.allowedChats, chatKey))) return
       const eventPath = oneBotEventPath(event).join('.')
-      if (event.post_type === 'notice') {
-        const decision = shouldBridgeNoticeEvent(event, lastSelfId)
-        if (!decision.bridge) {
-          debug(`[onebot] skipped bridging notice event ${eventPath} (${decision.reason})`)
-          return
-        }
-      }
       void wakeEvents.emit({
         type: `onebot.${eventPath}`,
         name: `OneBot ${eventPath}`,
