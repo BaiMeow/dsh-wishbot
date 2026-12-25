@@ -18,7 +18,7 @@
  *    - One or more unread groups -> emit ONE `chat.phone_check` wake event
  *      summarizing all unread groups together, just like opening the QQ chat
  *      list.
- * 3. AI self-control (`onebot_attention`):
+ * 3. AI self-control (`attention`):
  *    - `check_in`: schedule a one-off earlier check (e.g. "check back in 3 min
  *      to see if they replied"), then resume normal rhythm automatically.
  *    - `mute` / `unmute`: fold noisy groups so their badges don't wake the AI.

@@ -7,22 +7,17 @@
  * QQ messages, approved continuations, and scheduled tasks are dispatched to
  * the session's native inbox without waiting for a "reply" or enforcing a
  * reply timeout; whenever the Agent decides to message QQ, it calls
- * `onebot_send_message` proactively.
+ * `send_message` proactively.
  */
 
 import { createHash, randomUUID } from 'node:crypto'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { textOfContent } from './onebot.js'
 import {
-  DIARY_WRITE_TOOL,
-  ONEBOT_ATTENTION_TOOL,
-  ONEBOT_CALL_ACTION_TOOL,
-  ONEBOT_EVENT_CANCEL_TOOL,
-  ONEBOT_EVENT_EMIT_TOOL,
-  ONEBOT_SCHEDULE_CREATE_TOOL,
-  ONEBOT_SCHEDULE_DELETE_TOOL,
-  ONEBOT_SCHEDULE_TOGGLE_TOOL,
-  SAFE_ONEBOT_TOOLS,
+  ATTENTION_TOOL,
+  QQ_ACTION_TOOL,
+  SAFE_TOOLS,
+  SCHEDULE_TOOL,
   isReadOnlyOneBotAction,
 } from './tools.js'
 import {
@@ -33,7 +28,7 @@ import {
 } from './persona.js'
 
 const SANDBOX_RANK = { 'read-only': 0, 'workspace-write': 1, 'danger-full-access': 2 }
-export const ADMIN_APPROVAL_TOOL = 'onebot_admin_approval'
+export const ADMIN_APPROVAL_TOOL = 'ask_admin'
 
 // Read-only and UI-only tools that remain available while a non-admin request
 // waits for approval. Anything not listed here is considered state-changing and
@@ -41,7 +36,7 @@ export const ADMIN_APPROVAL_TOOL = 'onebot_admin_approval'
 // tools are deliberately denied by default.
 const SAFE_TOOL_NAMES = new Set([
   ADMIN_APPROVAL_TOOL,
-  ...SAFE_ONEBOT_TOOLS,
+  ...SAFE_TOOLS,
   'ask_user_question',
   'cordis_inspect',
   'get_goal',
@@ -175,7 +170,7 @@ export class SessionBrain {
   /**
    * Dispatch one prompt into a DSH session's native inbox without waiting for a
    * reply or imposing a turn timeout. The Agent runs asynchronously and sends
-   * any QQ messages proactively via `onebot_send_message`.
+   * any QQ messages proactively via `send_message`.
    * @param {{ sessionId: string, prompt: string, title?: string, approvalContext?: any, requestContext?: any }} request dispatch request.
    * @returns {Promise<{ sessionId: string, messageId: string }>}
    */
@@ -589,17 +584,12 @@ export class SessionBrain {
         if (context === undefined || context.isAdmin === true || context.approved === true) return undefined
         if (SAFE_TOOL_NAMES.has(exec?.name)) return undefined
         if (mode === 'standard') {
-          if (exec?.name === ONEBOT_CALL_ACTION_TOOL && isReadOnlyOneBotAction(exec?.args?.action)) {
+          if (exec?.name === QQ_ACTION_TOOL && isReadOnlyOneBotAction(exec?.args?.action)) {
             return undefined
           }
           if (
-            exec?.name === ONEBOT_SCHEDULE_CREATE_TOOL
-            || exec?.name === ONEBOT_SCHEDULE_DELETE_TOOL
-            || exec?.name === ONEBOT_SCHEDULE_TOGGLE_TOOL
-            || exec?.name === ONEBOT_EVENT_EMIT_TOOL
-            || exec?.name === ONEBOT_EVENT_CANCEL_TOOL
-            || exec?.name === ONEBOT_ATTENTION_TOOL
-            || exec?.name === DIARY_WRITE_TOOL
+            exec?.name === SCHEDULE_TOOL
+            || exec?.name === ATTENTION_TOOL
           ) {
             return undefined
           }

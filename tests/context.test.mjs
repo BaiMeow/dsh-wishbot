@@ -16,12 +16,6 @@ import {
 } from '../dsh-onebot/lib/prompt.js'
 import { createRuntime } from '../dsh-onebot/lib/runtime.js'
 import { Config } from '../dsh-onebot/lib/schema.js'
-import {
-  ONEBOT_MEMORY_READ_TOOL,
-  ONEBOT_MEMORY_WRITE_TOOL,
-  SAFE_ONEBOT_TOOLS,
-  createOneBotTools,
-} from '../dsh-onebot/lib/tools.js'
 
 const quietLogger = {
   debug() {},
@@ -229,39 +223,11 @@ test('MemoryStore enforces scope validation, size limits, and tool access restri
     )
     await assert.rejects(() => store.read('chat', '../evil'), /无效的 chatKey/)
 
-    assert.ok(SAFE_ONEBOT_TOOLS.includes(ONEBOT_MEMORY_READ_TOOL))
-    assert.ok(!SAFE_ONEBOT_TOOLS.includes(ONEBOT_MEMORY_WRITE_TOOL))
-
-    const config = normalizeConfig({ workspace: dir, context: { memoryEnabled: true, memoryMaxChars: 100 } })
-    let reqCtx = { chatKey: 'group:123', isAdmin: false, approved: false }
-    const tools = createOneBotTools({
-      getConfig: () => config,
-      getTransport: () => ({}),
-      getHistory: () => new RecentHistory(5),
-      getScheduler: () => ({}),
-      getMemory: () => store,
-      getRequestContext: () => reqCtx,
-      sendRaw: async () => [],
-    })
-    const readTool = tools.find((t) => t.name === ONEBOT_MEMORY_READ_TOOL)
-    const writeTool = tools.find((t) => t.name === ONEBOT_MEMORY_WRITE_TOOL)
-
-    // Non-admin can read current chat memory, cannot read global or other chats.
-    const own = await readTool.execute({ scope: 'chat' }, {})
-    assert.equal(own.ok, true)
-    assert.match(own.content, /每周五汇报进度/)
-    assert.equal((await readTool.execute({ scope: 'global' }, {})).ok, false)
-    assert.equal((await readTool.execute({ scope: 'chat', chatKey: 'group:999' }, {})).ok, false)
-    assert.equal((await writeTool.execute({ scope: 'global', content: 'nope' }, {})).ok, false)
-
-    // Admin can write global memory.
-    reqCtx = { chatKey: 'group:123', isAdmin: true, approved: true }
-    const g = await writeTool.execute({ scope: 'global', content: '机器人名叫 Atri' }, {})
-    assert.equal(g.ok, true)
-    assert.equal((await readTool.execute({ scope: 'global' }, {})).content, '机器人名叫 Atri')
-
-    // Clearing via empty replace removes the file.
-    const cleared = await writeTool.execute({ scope: 'global', content: '', mode: 'replace' }, {})
+    // Admin/direct store write and clear via empty replace.
+    const g = await store.write('global', undefined, '机器人名叫 Atri', { mode: 'replace', maxChars: 100 })
+    assert.equal(g.text, '机器人名叫 Atri')
+    assert.equal((await store.read('global')).text, '机器人名叫 Atri')
+    const cleared = await store.write('global', undefined, '', { mode: 'replace', maxChars: 100 })
     assert.equal(cleared.length, 0)
     assert.equal((await store.read('global')).text, '')
   } finally {
@@ -298,7 +264,7 @@ test('SessionBrain epoch ids stay backward-compatible and summarize() blocks all
         effect: (cb) => { cb(); return () => {} },
       },
       followup(message) {
-        const blocked = guard({ name: 'onebot_send_message', agent })
+        const blocked = guard({ name: 'send_message', agent })
         assert.equal(blocked?.info?.code, 'ONEBOT_SUMMARY_ONLY')
         emit('agent/inbox/claimed', { agent, message, turn: 1 })
         queueMicrotask(() => {
@@ -337,7 +303,7 @@ test('SessionBrain epoch ids stay backward-compatible and summarize() blocks all
     })
     assert.equal(summary, '交接摘要内容')
     assert.ok(trackedChars.reduce((a, b) => a + b, 0) > 0)
-    assert.equal(guard({ name: 'onebot_send_message', agent }), undefined)
+    assert.equal(guard({ name: 'send_message', agent }), undefined)
     brain.dispose()
   } finally {
     await rm(dir, { recursive: true, force: true })

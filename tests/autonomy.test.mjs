@@ -12,11 +12,10 @@ import { extractMedia, parseIncomingEvent } from '../dsh-onebot/lib/onebot.js'
 import { buildFallbackPrompt } from '../dsh-onebot/lib/prompt.js'
 import { createRuntime } from '../dsh-onebot/lib/runtime.js'
 import {
-  ONEBOT_ATTENTION_TOOL,
-  ONEBOT_FETCH_MEDIA_TOOL,
-  ONEBOT_MEMORY_WRITE_TOOL,
-  ONEBOT_SEND_MESSAGE_TOOL,
-  ONEBOT_STATUS_TOOL,
+  ATTENTION_TOOL,
+  FETCH_MEDIA_TOOL,
+  SEND_MESSAGE_TOOL,
+  STATUS_TOOL,
 } from '../dsh-onebot/lib/tools.js'
 
 const quietLogger = {
@@ -255,14 +254,10 @@ export function setup(bot) {
     const runtime = createRuntime({ ctx, config, logger: quietLogger })
     await runtime.start()
 
-    // Save chat memory
-    const memWrite = globalTools.get(ONEBOT_MEMORY_WRITE_TOOL)
-    const saved = await memWrite.execute({
-      scope: 'chat',
-      chatKey: 'group:100',
-      content: '群 100 偏好简洁风格',
-    }, {})
-    assert.equal(saved.ok, true)
+    // Save chat memory directly
+    const memoryChatsDir = path.join(dir, 'bot', 'data', 'memory', 'chats')
+    await mkdir(memoryChatsDir, { recursive: true })
+    await writeFile(path.join(memoryChatsDir, 'group_100.md'), '群 100 偏好简洁风格\n', 'utf8')
 
     // 1. Keyword wake-up ("小助手") works immediately without @
     await runtime.handleEvent({
@@ -305,7 +300,7 @@ export function setup(bot) {
     assert.equal(dispatchedPrompts.length, 1, 'unaddressed messages must wait for personal rhythm')
 
     // 3. AI triggers a one-off check_in -> ONE single wake event contains BOTH unread groups!
-    const attentionTool = globalTools.get(ONEBOT_ATTENTION_TOOL)
+    const attentionTool = globalTools.get(ATTENTION_TOOL)
     const scheduled = await attentionTool.execute({ action: 'check_in', delayMinutes: 0.002 }, {})
     assert.equal(scheduled.ok, true)
     assert.ok(await waitFor(() => dispatchedPrompts.some((p) => p.includes('chat.phone_check'))))
@@ -347,7 +342,7 @@ export function setup(bot) {
     await writeFile(path.join(handlersDir, 'broken_module.mjs'), 'export default { name: "bad" }\n', 'utf8')
     assert.ok(await waitFor(() => dispatchedPrompts.some((p) => p.includes('system.handler_error'))))
 
-    const statusTool = globalTools.get(ONEBOT_STATUS_TOOL)
+    const statusTool = globalTools.get(STATUS_TOOL)
     const status = await statusTool.execute({}, {})
     assert.equal(status.handlers.errors.length, 1)
     assert.equal(status.handlers.errors[0].file, 'broken_module.mjs')
@@ -387,7 +382,7 @@ test('onebot_fetch_media expands forward messages, inspects messages, and downlo
     const runtime = createRuntime({ ctx, config, logger: quietLogger })
     await runtime.start()
 
-    const fetchTool = globalTools.get(ONEBOT_FETCH_MEDIA_TOOL)
+    const fetchTool = globalTools.get(FETCH_MEDIA_TOOL)
     assert.ok(fetchTool)
 
     const dl = await fetchTool.execute({
@@ -400,7 +395,7 @@ test('onebot_fetch_media expands forward messages, inspects messages, and downlo
     const bytes = await readFile(dl.path)
     assert.equal(bytes[0], 0x89)
 
-    assert.ok(globalTools.has(ONEBOT_SEND_MESSAGE_TOOL))
+    assert.ok(globalTools.has(SEND_MESSAGE_TOOL))
 
     await runtime.stop()
   } finally {

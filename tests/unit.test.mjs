@@ -440,9 +440,9 @@ test('session brain registers an approval tool and gates state-changing tools fo
           assert.equal(registeredDefinition?.name, ADMIN_APPROVAL_TOOL)
           approvalCalls.push(['guard-write-before', guard({ name: 'write', agent })?.info?.code])
           approvalCalls.push(['guard-read', guard({ name: 'read', agent })])
-          approvalCalls.push(['guard-get-action', guard({ name: 'onebot_call_action', args: { action: 'get_group_list' }, agent })])
-          approvalCalls.push(['guard-mutating-action', guard({ name: 'onebot_call_action', args: { action: 'delete_msg' }, agent })?.info?.code])
-          approvalCalls.push(['guard-schedule', guard({ name: 'onebot_schedule_create', agent })])
+          approvalCalls.push(['guard-get-action', guard({ name: 'qq_action', args: { action: 'get_group_list' }, agent })])
+          approvalCalls.push(['guard-mutating-action', guard({ name: 'qq_action', args: { action: 'delete_msg' }, agent })?.info?.code])
+          approvalCalls.push(['guard-schedule', guard({ name: 'schedule', agent })])
           const result = await registeredDefinition.execute(
             { summary: '修改 bot/handlers/example.mjs' },
             { signal: new AbortController().signal },

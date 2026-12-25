@@ -186,7 +186,7 @@ export function createRuntime({ ctx, config: initialConfig, logger }) {
         name: '处理器热重载异常',
         source: 'system',
         dedupeKey: `handler-error:${hash}`,
-        prompt: `检测到 bot/handlers/ 热重载出现以下加载或 setup() 错误，请检查并修复对应文件，修复后可调用 onebot_status 确认恢复正常：\n${summary}`,
+        prompt: `检测到 bot/handlers/ 热重载出现以下加载或 setup() 错误，请检查并修复对应文件，修复后可调用 status 确认恢复正常：\n${summary}`,
         payload: {
           errors: errors.map((e) => ({ file: path.basename(e.file), message: e.message })),
         },

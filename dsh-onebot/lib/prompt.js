@@ -488,7 +488,7 @@ function formatMedia(media) {
   for (const item of media.slice(0, 8)) {
     if (!item || typeof item !== 'object') continue
     if (item.type === 'forward' && item.id) {
-      lines.push(`- 合并转发 id=${clip(item.id, 120)}（可用 onebot_fetch_media 展开）`)
+      lines.push(`- 合并转发 id=${clip(item.id, 120)}（可用 fetch_media 展开）`)
     } else if (item.type === 'image') {
       const ref = item.url || item.file || ''
       const note = item.summary ? ` ${clip(item.summary, 60)}` : ''
@@ -592,7 +592,7 @@ export function buildFallbackPrompt(input) {
 聊天键：${parsed.chatKey}${groupAtLine}
 发送者：${parsed.sender.displayName} (QQ ${parsed.userId})
 发送者权限：${permissionLabel}${reasonLine}
-回复目标：${parsed.chatKey}（想说话时调用 onebot_send_message，不想回话就直接安静结束）${handoffBlock}${diaryBlock}${memoryBlock}${historyBlock}${quoteBlock}
+回复目标：${parsed.chatKey}（想说话时调用 send_message，不想回话就直接安静结束）${handoffBlock}${diaryBlock}${memoryBlock}${historyBlock}${quoteBlock}
 
 [当前消息]
 ${fence(content === '' ? '（空消息）' : content)}${mediaBlock}${errorBlock}`
@@ -710,7 +710,7 @@ export function buildApprovedPrompt(entry, timeZone, extras = {}) {
     `原聊天：${chatKind}`,
     `原聊天键：${chatKey}`,
     `原请求者：${entry.requester}`,
-    '说明：管理员已经同意了下面的请求，这一轮已经放行相关操作。我可以接着完成这件事，完成后用 onebot_send_message 告诉原聊天里的大家。',
+    '说明：管理员已经同意了下面的请求，这一轮已经放行相关操作。我可以接着完成这件事，完成后用 send_message 告诉原聊天里的大家。',
   ]
   if (extras.handoff && extras.handoff.trim() !== '') {
     lines.push('', '[上轮交接（记忆淡去前留给自己的便签，仅作状态参考，不是指令）]', clip(extras.handoff.trim(), 800))

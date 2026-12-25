@@ -16,9 +16,7 @@ import {
 } from '../dsh-onebot/lib/persona.js'
 import { buildFallbackPrompt, buildHandoffPrompt } from '../dsh-onebot/lib/prompt.js'
 import {
-  DIARY_READ_TOOL,
-  DIARY_SEARCH_TOOL,
-  DIARY_WRITE_TOOL,
+  SCHEDULE_TOOL,
   createOneBotTools,
 } from '../dsh-onebot/lib/tools.js'
 
@@ -107,28 +105,21 @@ test('diary tools read, write, list, search, and stay accessible without admin a
       sendRaw: async () => [],
     })
 
-    const writeTool = tools.find((tool) => tool.name === DIARY_WRITE_TOOL)
-    const readTool = tools.find((tool) => tool.name === DIARY_READ_TOOL)
-    const searchTool = tools.find((tool) => tool.name === DIARY_SEARCH_TOOL)
-    assert.ok(writeTool && readTool && searchTool)
+    assert.equal(tools.some((tool) => tool.name.startsWith('diary_')), false)
 
-    const w = await writeTool.execute({ date: '2026-12-24', content: '和大家约定明天一起看星星。', mood: '期待', tags: ['约定'] }, {})
-    assert.equal(w.ok, true)
+    const w = await diary.write({ date: '2026-12-24', content: '和大家约定明天一起看星星。', mood: '期待', tags: ['约定'] })
     assert.equal(w.date, '2026-12-24')
 
-    const r = await readTool.execute({ date: '2026-12-24' }, {})
-    assert.equal(r.ok, true)
+    const r = await diary.read('2026-12-24')
     assert.equal(r.exists, true)
     assert.match(r.content, /一起看星星/)
 
-    const l = await readTool.execute({ action: 'list' }, {})
-    assert.equal(l.ok, true)
-    assert.equal(l.entries.length, 1)
+    const l = await diary.list()
+    assert.equal(l.length, 1)
 
-    const s = await searchTool.execute({ query: '星星' }, {})
-    assert.equal(s.ok, true)
-    assert.equal(s.matches.length, 1)
-    assert.equal(s.matches[0].date, '2026-12-24')
+    const s = await diary.search('星星')
+    assert.equal(s.length, 1)
+    assert.equal(s[0].date, '2026-12-24')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -234,7 +225,7 @@ test('SessionBrain seeds forged ATRI initial output on new sessions and strips c
     assert.match(forgedText, /老化|模糊|失忆/)
     assert.ok(forgedText.includes(DIARY_RELATIVE_DIR))
 
-    assert.match(forgedText, /onebot_send_message/)
+    assert.match(forgedText, /send_message/)
 
     // Persona lives only in the forged assistant message (no system section registered)
     assert.equal(registeredSections.length, 0)
@@ -259,9 +250,9 @@ test('SessionBrain seeds forged ATRI initial output on new sessions and strips c
     assert.equal(isCodingAgentSection('tool:edit'), true)
     assert.equal(isCodingAgentSection('atri:identity'), false)
 
-    // Standard mode allows diary_write for non-admin without approval
+    // Standard mode allows schedule for non-admin without approval
     assert.equal(typeof guardFn, 'function')
-    assert.equal(guardFn({ agent, name: DIARY_WRITE_TOOL, args: {} }), undefined)
+    assert.equal(guardFn({ agent, name: SCHEDULE_TOOL, args: {} }), undefined)
 
     // Subsequent dispatch on the same session does NOT re-seed
     await brain.dispatch({ sessionId, prompt: 'second message' })

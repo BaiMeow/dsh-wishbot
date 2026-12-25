@@ -11,10 +11,7 @@ import { RecentHistory, buildWakeEventPrompt } from '../dsh-onebot/lib/prompt.js
 import { createRuntime } from '../dsh-onebot/lib/runtime.js'
 import { ScheduleManager } from '../dsh-onebot/lib/scheduler.js'
 import {
-  ONEBOT_EVENT_CANCEL_TOOL,
-  ONEBOT_EVENT_EMIT_TOOL,
-  ONEBOT_EVENT_LIST_TOOL,
-  ONEBOT_SCHEDULE_CREATE_TOOL,
+  SCHEDULE_TOOL,
   createOneBotTools,
 } from '../dsh-onebot/lib/tools.js'
 
@@ -177,43 +174,47 @@ test('Event tools enforce non-admin chat isolation and support emit/list/cancel'
     })
     const byName = new Map(tools.map((t) => [t.name, t]))
 
+    const scheduleTool = byName.get(SCHEDULE_TOOL)
+
     // Non-admin in group:100
     activeContext = { chatKey: 'group:100', isAdmin: false, approved: false }
-    const sameChat = await byName.get(ONEBOT_EVENT_EMIT_TOOL).execute({
-      type: 'reminder',
+    const sameChat = await scheduleTool.execute({
+      action: 'set',
       name: '喝水',
       prompt: '提醒喝水',
       delaySeconds: 120,
     }, {})
     assert.equal(sameChat.ok, true)
-    assert.equal(sameChat.status, 'scheduled')
-    assert.equal(sameChat.event.chatKey, 'group:100')
+    assert.equal(sameChat.kind, 'schedule')
+    assert.equal(sameChat.task.chatKey, 'group:100')
 
-    const crossChat = await byName.get(ONEBOT_EVENT_EMIT_TOOL).execute({
+    const crossChat = await scheduleTool.execute({
+      action: 'set',
       chatKey: 'group:200',
       prompt: '跨群唤醒',
     }, {})
     assert.equal(crossChat.ok, false)
     assert.match(crossChat.error, /非管理员/)
 
-    // Autonomous turn creates an event in group:200
+    // Autonomous turn creates a reminder in group:200
     activeContext = undefined
-    const adminEvt = await byName.get(ONEBOT_EVENT_EMIT_TOOL).execute({
+    const adminEvt = await scheduleTool.execute({
+      action: 'set',
       chatKey: 'group:200',
       prompt: '群200任务',
       delaySeconds: 120,
     }, {})
     assert.equal(adminEvt.ok, true)
 
-    // Non-admin list only sees group:100, cannot cancel group:200 event
+    // Non-admin list only sees group:100, cannot cancel group:200 reminder
     activeContext = { chatKey: 'group:100', isAdmin: false, approved: false }
-    const restrictedList = await byName.get(ONEBOT_EVENT_LIST_TOOL).execute({}, {})
-    assert.deepEqual(restrictedList.pending.map((e) => e.chatKey), ['group:100'])
-    const blockedCancel = await byName.get(ONEBOT_EVENT_CANCEL_TOOL).execute({ id: adminEvt.event.id }, {})
+    const restrictedList = await scheduleTool.execute({ action: 'list' }, {})
+    assert.deepEqual(restrictedList.tasks.map((e) => e.chatKey), ['group:100'])
+    const blockedCancel = await scheduleTool.execute({ action: 'cancel', id: adminEvt.task.id }, {})
     assert.equal(blockedCancel.cancelled, false)
 
-    // Non-admin can cancel own chat's pending event
-    const okCancel = await byName.get(ONEBOT_EVENT_CANCEL_TOOL).execute({ id: sameChat.event.id }, {})
+    // Non-admin can cancel own chat's reminder
+    const okCancel = await scheduleTool.execute({ action: 'cancel', id: sameChat.task.id }, {})
     assert.equal(okCancel.cancelled, true)
 
     // Prompt rendering
@@ -402,8 +403,9 @@ export default {
     assert.ok(await waitFor(() => dispatchedPrompts.some((p) => p.includes('外部脚本唤醒'))))
 
     // Verify ScheduleManager routes through WakeEventManager
-    const createSchedule = globalTools.get(ONEBOT_SCHEDULE_CREATE_TOOL)
-    const sched = await createSchedule.execute({
+    const scheduleTool = globalTools.get(SCHEDULE_TOOL)
+    const sched = await scheduleTool.execute({
+      action: 'set',
       name: 'sched-via-events',
       prompt: '通过事件总线触发的定时任务',
       delaySeconds: 1,

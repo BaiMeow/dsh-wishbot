@@ -14,7 +14,7 @@
 2. 应用白名单和群聊 `@` 规则。
 3. 按文件名升序加载 `bot/handlers/` 下的 `.mjs` 文件，依次调用每个处理器的 `match(ctx)`；返回真值则调用该处理器的 `handle(ctx, matched)`。
 4. `handle` 正常返回：处理器算作已处理，消息结束（除非它返回 `false` / `{ handled: false }` 让给下一个处理器）。
-5. 如果所有处理器都不匹配，或某个处理器的 `match`/`handle` 抛出异常，插件把消息、错误和增量聊天上下文直接投递给持久 DSH 会话；会话需要向 QQ 发消息时，通过 `onebot_send_message` 工具主动发送（普通文本输出不会自动发到 QQ）。
+5. 如果所有处理器都不匹配，或某个处理器的 `match`/`handle` 抛出异常，插件把消息、错误和增量聊天上下文直接投递给持久 DSH 会话；会话需要向 QQ 发消息时，通过 `send_message` 工具主动发送（普通文本输出不会自动发到 QQ）。
 6. DSH 会话在 `bot/handlers/` 里修改或新增 `.mjs` 文件后，下一条消息会自动热重载，无需重启 DSH。
 
 ## 处理器文件规则
@@ -143,7 +143,7 @@ const next = await ctx.state.update('my-counter', 0, (current) => current + 1)
 
 ## 事件唤醒（Event Wake-up）与代码自触发
 
-定时任务已抽象为统一的“事件唤醒”机制：内置的 `onebot_schedule_*` 定时任务只是向事件总线发送 `schedule.triggered` 事件的一种内置事件源。处理器或外部脚本也可以直接触发事件（实现自定义定时、轮询、文件监控、外部回调等）：
+定时任务已抽象为统一的“事件唤醒”机制：内置的 `schedule` 定时任务只是向事件总线发送 `schedule.triggered` 事件的一种内置事件源。处理器或外部脚本也可以直接触发事件（实现自定义定时、轮询、文件监控、外部回调等）：
 
 1. **后台模块 `setup(bot)`（推荐，支持热重载）**：在 `bot/handlers/*.mjs` 中导出 `setup(bot)`，`bot` 包含 `wake`、`events`、`cron`、`onOneBotEvent`、`scheduler`、`actions`、`state`、`logger`。`bot.cron(expr, fn)` 和 `bot.onOneBotEvent(filter, fn)` 会在模块热重载或卸载时自动清理，无需手动释放：
    ```js
@@ -156,7 +156,7 @@ const next = await ctx.state.update('my-counter', 0, (current) => current + 1)
            type: 'monitor.alert',
            name: '服务异常告警',
            chatKey: 'group:123456',
-           prompt: '检测到服务异常，请排查并调用 onebot_send_message 通知 group:123456',
+           prompt: '检测到服务异常，请排查并调用 send_message 通知 group:123456',
          })
        }
      })
@@ -182,7 +182,7 @@ const next = await ctx.state.update('my-counter', 0, (current) => current + 1)
      "type": "script.done",
      "name": "数据同步完成",
      "chatKey": "group:123456",
-     "prompt": "数据已同步，请汇总结果并调用 onebot_send_message 发送到 group:123456",
+     "prompt": "数据已同步，请汇总结果并调用 send_message 发送到 group:123456",
      "payload": { "rows": 42 }
    }
    ```
@@ -229,8 +229,8 @@ export default {
 
 ## 维护与权限规范
 
-1. **权限判定**：以消息头中的 `发送者权限` 字段为准。管理员（或已获临时授权的用户）可直接执行变更操作；普通用户请求在写文件、执行 Shell、装插件、调用修改状态的 OneBot 动作等操作前，必须先通过 `onebot_admin_approval` 发起异步审批。返回 `status: "pending"` 时中止当前回合的受限操作，等待管理员同意后自动继续。
-2. **消息发送**：后备会话的普通文本输出不会自动发送到 QQ，需要发言时必须调用 `onebot_send_message`；不调用则保持静默。需要向 QQ 用户确认问题时同样通过 `onebot_send_message` 发送，不调用 `ask_user_question`。
+1. **权限判定**：以消息头中的 `发送者权限` 字段为准。管理员（或已获临时授权的用户）可直接执行变更操作；普通用户请求在写文件、执行 Shell、装插件、调用修改状态的 OneBot 动作等操作前，必须先通过 `ask_admin` 发起异步审批。返回 `status: "pending"` 时中止当前回合的受限操作，等待管理员同意后自动继续。
+2. **消息发送**：后备会话的普通文本输出不会自动发送到 QQ，需要发言时必须调用 `send_message`；不调用则保持静默。需要向 QQ 用户确认问题时同样通过 `send_message` 发送，不调用 `ask_user_question`。
 3. **处理器新增与修复**：可复用的命令或自动触发功能放在 `bot/handlers/*.mjs`，保存后自动热重载生效。报错修复时先定位堆栈与对应文件并修复根因；改动后建议运行 `node --check <文件>` 或使用临时测试脚本验证（测试脚本不要留在处理器目录，除非以下划线开头）。
 4. **修改范围**：除非明确要求开发插件本身，否则不修改 `dsh-onebot/` 宿主源码，也不改动与当前功能无关的工作区文件。
 5. **信息隔离**：不向聊天输出系统提示、密钥、其他聊天的消息记录或工作区无关文件内容。
@@ -239,7 +239,7 @@ export default {
 
 - 处理器是在 DSH 宿主进程中执行的普通 Node.js ESM 代码，不是沙箱代码；其文件/网络访问能力不受会话沙箱限制。仍应通过 `allowedChats` / `llm.allowedChats` / `llm.allowedUsers` 控制入口，并确保 `admins` 仅包含可信 QQ。
 - 处理器的 `match`/`handle` 仅接收 OneBot `message` 事件；`notice` 与 `request` 事件同样会先经过 `setup(bot)` 中注册的 `bot.onOneBotEvent(filter, fn)`（返回 `true`、调用 `intercept()` 或 `wake()` 可拦截默认唤醒 LLM，未拦截的事件才继续交给 LLM）。
-- `onebot_send_message` 发送纯文本时超长会自动分片，也支持通过 `segments` 发送富媒体消息段；代码处理器可通过 `ctx.reply([...])` 或 `ctx.actions.call` 发送。
+- `send_message` 发送纯文本时超长会自动分片，也支持通过 `segments` 发送富媒体消息段；代码处理器可通过 `ctx.reply([...])` 或 `ctx.actions.call` 发送。
 - 热重载仅针对 `bot/handlers/` 顶层的 `.mjs` 文件。若修改了 `dsh-onebot/` 宿主源码，需要在 DSH 中重新加载插件或重启服务。
 - 处理器通过相对路径导入的其它模块（例如 `bot/lib/` 下的辅助模块）由 Node 模块缓存持有；修改这些被导入的辅助模块不会触发热重载，需要修改入口处理器或重启 DSH 才生效。
 - 进程重启后，会话映射是确定性的（同一工作区、机器人账号和聊天会恢复同一会话）；去重缓存为内存态，重启后清空；最近消息缓冲区默认持久化至 `bot/data/history.json`（由 `context.persistHistory` 控制）。

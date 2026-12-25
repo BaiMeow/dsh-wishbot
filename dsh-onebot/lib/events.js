@@ -5,7 +5,7 @@
  * message flow through this manager:
  * - Built-in schedules (cron & one-shot timers from ScheduleManager)
  * - In-process handler code (`setup(bot)` / `ctx.wake()` / `ctx.events.emit()`)
- * - Model-callable tools (`onebot_event_emit`)
+ * - Model-callable tools (`schedule`)
  * - Standalone workspace scripts dropping JSON files into `bot/data/events/inbox/`
  *
  * Immediate events dispatch right away; delayed events (`delaySeconds` or

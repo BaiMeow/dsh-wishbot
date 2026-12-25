@@ -10,17 +10,17 @@
 ## 核心特性
 
 - **代码优先 + 热重载**：收到的 QQ 消息、通知（`notice`）和请求（`request`）先交给 `bot/handlers/*.mjs` 处理；匹配成功直接由代码响应，不消耗模型调用。新增或修改处理器会在下一条事件前自动热重载。
-- **纯主动发送架构**：插件只把事件上下文投递进持久 DSH 会话的 inbox（无回复超时）。模型的思考文本不会自动发往 QQ，需要说话时通过 `onebot_send_message` 主动发送；没被叫到或不想插话时可保持静默。
+- **纯主动发送架构**：插件只把事件上下文投递进持久 DSH 会话的 inbox（无回复超时）。模型的思考文本不会自动发往 QQ，需要说话时通过 `send_message` 主动发送；没被叫到或不想插话时可保持静默。
 - **ATRI 人格与双层记忆**：
   - **去 Coding Agent 化**：内置 `atri` preset 与系统提示词过滤，移除默认开发身份与无关技能目录，使会话专注于 QQ 陪伴与对话；新会话启动或轮转时注入第一人称苏醒引导。
   - **短期记忆轮转**：按 `context.idleResetMinutes`（默认 `120` 分钟，设 `0` 关闭）、`maxTurnsPerSession`（默认 `50`）或 `maxSessionChars`（默认 `120000`）自动轮转会话代次，并在轮转前可选生成交接摘要（`handoffSummary`）。
-  - **长期日记本**：`bot/data/diary/YYYY-MM-DD.md` 按日持久保存，通过 `diary_read`、`diary_write`、`diary_search` 读写与检索，冷启动时自动附上最近日记摘要；另有可选的轻量备忘卡片 `bot/data/memory/`（`context.memoryEnabled`）。
+  - **长期日记本**：`bot/data/diary/YYYY-MM-DD.md` 按日持久保存，由会话直接用内置文本编辑能力读写检索，冷启动时自动附上最近日记摘要；另有可选的轻量备忘卡片 `bot/data/memory/`（`context.memoryEnabled`）。
 - **统一事件唤醒与自主节奏**：
-  - 定时与一次性提醒统一走事件唤醒总线（`onebot_schedule_*` / `onebot_event_*`）。
-  - 可开启“自主看手机”节奏（`events.phoneCheckEnabled`）：在 `checkMinMinutes`–`checkMaxMinutes` 间汇总查看未读群消息，没新消息时不消耗 token；支持免打扰时段（`events.quietHours`）、额外唤醒词（`events.keywords`）和群折叠（`onebot_attention`）。
+  - 定时提醒与即时/延迟唤醒事件统一由 `schedule` 工具管理。
+  - 可开启“自主看手机”节奏（`events.phoneCheckEnabled`）：在 `checkMinMinutes`–`checkMaxMinutes` 间汇总查看未读群消息，没新消息时不消耗 token；支持免打扰时段（`events.quietHours`）、额外唤醒词（`events.keywords`）和群折叠（`attention`）。
   - 处理器热重载报错时可自动发出自愈事件（`events.selfHealHandlers`），提醒会话排查修复。
-- **媒体与合并转发解析**：通过 `onebot_fetch_media` 展开合并转发聊天记录、查询指定消息附件，或下载图片/媒体到本地查看。
-- **异步管理员审批**：非管理员触发敏感操作（写文件、执行命令、跨聊天发消息、写操作 OneBot API 等）时，通过 `onebot_admin_approval` 向管理员 QQ 私聊发送确认请求并立即返回 `pending`（不阻塞聊天）。管理员回复 `同意 <编号>` / `拒绝 <编号>`、引用回复，或使用 `/pending`、`/trust`、`/untrust`、`/trusts` 即可处理。
+- **媒体与合并转发解析**：通过 `fetch_media` 展开合并转发聊天记录、查询指定消息附件，或下载图片/媒体到本地查看。
+- **异步管理员审批**：非管理员触发敏感操作（写文件、执行命令、跨聊天发消息、写操作 OneBot API 等）时，通过 `ask_admin` 向管理员 QQ 私聊发送确认请求并立即返回 `pending`（不阻塞聊天）。管理员回复 `同意 <编号>` / `拒绝 <编号>`、引用回复，或使用 `/pending`、`/trust`、`/untrust`、`/trusts` 即可处理。
 - **增量上下文持久化**：本地消息缓冲区持久化在 `bot/data/history.json`，基于游标按需注入未见消息、折叠代码命令噪音并解析引用原文。
 
 ## 目录结构
@@ -53,20 +53,24 @@
 1. OneBot v11 客户端（NapCat、LLOneBot、Lagrange、go-cqhttp 等）通过反向或正向 WebSocket 将事件发给 `dsh-onebot`。
 2. 插件先按文件名顺序执行 `bot/handlers/*.mjs` 中的匹配处理器；命中则直接处理（消息、通知、请求均可拦截）。
 3. 未命中或处理器抛错时，插件将时间、聊天、发送者与权限标记、触发原因、错误摘要、引用原文及增量上下文投递到持久 DSH 会话的 inbox。
-4. 会话按需调用内置工具完成对话、查记忆、看图、定提醒或执行任务；需要回复 QQ 时调用 `onebot_send_message`。
-5. 涉及高风险操作且发送者不是管理员（也无临时授权）时，工具守卫会拦截并要求先调用 `onebot_admin_approval`；管理员同意后会话自动唤醒继续执行。
+4. 会话按需调用内置工具完成对话、查日记文件、看图、定提醒或执行任务；需要回复 QQ 时调用 `send_message`。
+5. 涉及高风险操作且发送者不是管理员（也无临时授权）时，工具守卫会拦截并要求先调用 `ask_admin`；管理员同意后会话自动唤醒继续执行。
 6. 若会话新增或修改了 `bot/handlers/*.mjs`，下一条事件会自动热重载生效。
 
-## 内置工具一览
+## 内置工具一览（8 个精简工具）
 
-| 分类 | 工具 | 说明 |
-| --- | --- | --- |
-| 消息与查询 | `onebot_send_message` / `onebot_list_chats` / `onebot_get_history` / `onebot_call_action` / `onebot_status` | 主动发消息、查看在线聊天与历史、调用扩展 OneBot API、查看运行状态 |
-| 媒体解析 | `onebot_fetch_media` | 展开合并转发、读取指定消息正文/附件、下载媒体 URL |
-| 日记与记忆 | `diary_read` / `diary_write` / `diary_search` / `onebot_memory_read` / `onebot_memory_write` | 读写与检索按日保存的长期日记；读写可选的简短备忘卡片 |
-| 定时与事件 | `onebot_schedule_create` / `list` / `delete` / `toggle`、`onebot_event_emit` / `list` / `cancel` | 管理 cron/一次性定时提醒与即时或延迟唤醒事件 |
-| 自主节奏 | `onebot_attention` | 查看未读红点与下次看手机时间、预约回看（`check_in`）、群免打扰（`mute` / `unmute`） |
-| 权限审批 | `onebot_admin_approval` | 为非管理员请求提交异步管理员确认 |
+| 工具 | 说明 |
+| --- | --- |
+| `send_message` | 主动向 QQ 好友或群聊发送消息（纯文本或消息段，可选 `@`） |
+| `chat_history` | 列出最近聊天与在线状态（`action="list"`），或读取指定/当前聊天记录（`action="messages"`） |
+| `qq_action` | 调用扩展的 OneBot v11 API（查询群列表/成员、点赞、撤回等） |
+| `fetch_media` | 展开合并转发记录、读取指定消息正文/附件，或下载媒体 URL 到本地 |
+| `status` | 查看在线状态、处理器健康、事件队列、看手机节奏与定时任务摘要 |
+| `schedule` | 统一管理定时任务与唤醒事件（`action="set" \| "list" \| "cancel" \| "toggle"`，支持 `cron` / `runAt` / `delaySeconds`） |
+| `attention` | 查看未读红点与下次看手机时间（`status`）、预约回看（`check_in`）、群免打扰（`mute` / `unmute`） |
+| `ask_admin` | 为非管理员请求提交异步管理员确认 |
+
+> 日记（`bot/data/diary/YYYY-MM-DD.md`）和可选备忘卡片（`bot/data/memory/`）不再封装专用工具，由会话直接通过内置文件/文本编辑能力读写和搜索。
 
 ## 快速开始与验证
 
@@ -78,7 +82,7 @@
 - 发送 `echo 你好` → 回复 `你好`（`bot/handlers/echo.mjs`）
 - 发送 `帮助` → 列出当前处理器（`bot/handlers/help.mjs`）
 - 发送 `flip` → 回复“正面”或“反面”（`bot/handlers/flip.mjs`，演示会话自编程热加载）
-- 发送普通聊天 → 进入 DSH 会话后备，由 `onebot_send_message` 主动回复
+- 发送普通聊天 → 进入 DSH 会话后备，由 `send_message` 主动回复
 - 访问 `http://127.0.0.1:8765/_onebot/health` → 查看连接、处理器、加载错误和配置摘要（配置了 token 时需带 `Authorization: Bearer <token>` 或 `?access_token=<token>`）
 
 ### 常用配置分组

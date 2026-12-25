@@ -10,14 +10,13 @@ import { RecentHistory, buildSchedulePrompt } from '../dsh-onebot/lib/prompt.js'
 import { createRuntime } from '../dsh-onebot/lib/runtime.js'
 import { ScheduleManager, nextCronTime, parseCronExpression } from '../dsh-onebot/lib/scheduler.js'
 import {
-  ONEBOT_CALL_ACTION_TOOL,
-  ONEBOT_GET_HISTORY_TOOL,
-  ONEBOT_LIST_CHATS_TOOL,
-  ONEBOT_SCHEDULE_CREATE_TOOL,
-  ONEBOT_SCHEDULE_DELETE_TOOL,
-  ONEBOT_SCHEDULE_LIST_TOOL,
-  ONEBOT_SCHEDULE_TOGGLE_TOOL,
-  ONEBOT_SEND_MESSAGE_TOOL,
+  ATTENTION_TOOL,
+  CHAT_HISTORY_TOOL,
+  FETCH_MEDIA_TOOL,
+  QQ_ACTION_TOOL,
+  SCHEDULE_TOOL,
+  SEND_MESSAGE_TOOL,
+  STATUS_TOOL,
   createOneBotTools,
 } from '../dsh-onebot/lib/tools.js'
 
@@ -170,14 +169,14 @@ test('OneBot tools support tool-based replies, silence, non-admin isolation, and
       },
     })
     const byName = new Map(tools.map((tool) => [tool.name, tool]))
-    assert.ok(byName.has(ONEBOT_SEND_MESSAGE_TOOL))
-    assert.ok(byName.has(ONEBOT_LIST_CHATS_TOOL))
-    assert.ok(byName.has(ONEBOT_GET_HISTORY_TOOL))
-    assert.ok(byName.has(ONEBOT_CALL_ACTION_TOOL))
-    assert.ok(byName.has(ONEBOT_SCHEDULE_CREATE_TOOL))
-    assert.ok(byName.has(ONEBOT_SCHEDULE_LIST_TOOL))
-    assert.ok(byName.has(ONEBOT_SCHEDULE_DELETE_TOOL))
-    assert.ok(byName.has(ONEBOT_SCHEDULE_TOGGLE_TOOL))
+    assert.equal(byName.size, 7)
+    assert.ok(byName.has(SEND_MESSAGE_TOOL))
+    assert.ok(byName.has(CHAT_HISTORY_TOOL))
+    assert.ok(byName.has(QQ_ACTION_TOOL))
+    assert.ok(byName.has(SCHEDULE_TOOL))
+    assert.ok(byName.has(STATUS_TOOL))
+    assert.ok(byName.has(FETCH_MEDIA_TOOL))
+    assert.ok(byName.has(ATTENTION_TOOL))
 
     // 1. Non-admin turn in group:100
     activeContext = {
@@ -188,7 +187,7 @@ test('OneBot tools support tool-based replies, silence, non-admin isolation, and
     }
 
     // Allowed to send to current chat (group:100) without specifying chatKey
-    const sameChat = await byName.get(ONEBOT_SEND_MESSAGE_TOOL).execute({ text: '你好 `Alice`' }, {})
+    const sameChat = await byName.get(SEND_MESSAGE_TOOL).execute({ text: '你好 `Alice`' }, {})
     assert.equal(sameChat.ok, true)
     assert.equal(sameChat.chatKey, 'group:100')
     assert.equal(sent[0].content, '你好 Alice')
@@ -196,22 +195,22 @@ test('OneBot tools support tool-based replies, silence, non-admin isolation, and
     assert.equal(sent[0].options.at, false)
 
     // Blocked from sending to another chat while non-admin unapproved
-    const crossChat = await byName.get(ONEBOT_SEND_MESSAGE_TOOL).execute({ chatKey: 'group:200', text: 'hi' }, {})
+    const crossChat = await byName.get(SEND_MESSAGE_TOOL).execute({ chatKey: 'group:200', text: 'hi' }, {})
     assert.equal(crossChat.ok, false)
     assert.match(crossChat.error, /非管理员/)
 
-    // Non-admin list_chats & get_history only see current chat
-    const restrictedList = await byName.get(ONEBOT_LIST_CHATS_TOOL).execute({}, {})
+    // Non-admin chat_history only sees current chat
+    const restrictedList = await byName.get(CHAT_HISTORY_TOOL).execute({ action: 'list' }, {})
     assert.deepEqual(restrictedList.recentChats.map((c) => c.chatKey), ['group:100'])
-    const restrictedHistory = await byName.get(ONEBOT_GET_HISTORY_TOOL).execute({ chatKey: 'group:200' }, {})
+    const restrictedHistory = await byName.get(CHAT_HISTORY_TOOL).execute({ chatKey: 'group:200' }, {})
     assert.equal(restrictedHistory.ok, false)
 
     // 2. Autonomous turn (no activeContext, e.g. scheduled task or Web UI)
     activeContext = undefined
-    const missingKey = await byName.get(ONEBOT_SEND_MESSAGE_TOOL).execute({ text: 'orphan' }, {})
+    const missingKey = await byName.get(SEND_MESSAGE_TOOL).execute({ text: 'orphan' }, {})
     assert.equal(missingKey.ok, false)
 
-    const proactive = await byName.get(ONEBOT_SEND_MESSAGE_TOOL).execute({
+    const proactive = await byName.get(SEND_MESSAGE_TOOL).execute({
       chatKey: 'group:200',
       text: '早安播报',
       at: '20002',
@@ -221,34 +220,36 @@ test('OneBot tools support tool-based replies, silence, non-admin isolation, and
     assert.equal(sent[1].options.at, true)
 
     // Disallowed chat rejected
-    const forbidden = await byName.get(ONEBOT_SEND_MESSAGE_TOOL).execute({ chatKey: 'group:9999', text: 'nope' }, {})
+    const forbidden = await byName.get(SEND_MESSAGE_TOOL).execute({ chatKey: 'group:9999', text: 'nope' }, {})
     assert.equal(forbidden.ok, false)
 
     // Raw action works
-    const actionRes = await byName.get(ONEBOT_CALL_ACTION_TOOL).execute({ action: 'get_group_list' }, {})
+    const actionRes = await byName.get(QQ_ACTION_TOOL).execute({ action: 'get_group_list' }, {})
     assert.equal(actionRes.ok, true)
     assert.equal(actionCalls[0].action, 'get_group_list')
 
-    // Schedule tools work
-    const created = await byName.get(ONEBOT_SCHEDULE_CREATE_TOOL).execute({
+    // Unified schedule tool works
+    const scheduleTool = byName.get(SCHEDULE_TOOL)
+    const created = await scheduleTool.execute({
+      action: 'set',
       name: 'daily',
       prompt: '发早报',
       cron: '0 9 * * *',
       chatKey: 'group:100',
     }, {})
     assert.equal(created.ok, true)
-    const listed = await byName.get(ONEBOT_SCHEDULE_LIST_TOOL).execute({}, {})
+    const listed = await scheduleTool.execute({ action: 'list' }, {})
     assert.equal(listed.tasks.length, 1)
-    const toggled = await byName.get(ONEBOT_SCHEDULE_TOGGLE_TOOL).execute({ id: created.task.id, enabled: false }, {})
+    const toggled = await scheduleTool.execute({ action: 'toggle', id: created.task.id, enabled: false }, {})
     assert.equal(toggled.ok, true)
     assert.equal(toggled.task.enabled, false)
-    const deleted = await byName.get(ONEBOT_SCHEDULE_DELETE_TOOL).execute({ id: created.task.id }, {})
-    assert.equal(deleted.deleted, true)
+    const deleted = await scheduleTool.execute({ action: 'cancel', id: created.task.id }, {})
+    assert.equal(deleted.cancelled, true)
 
     // Schedule prompt renders cleanly without suggesting tool calls
     const promptText = buildSchedulePrompt(created.task, 'Asia/Shanghai')
     assert.match(promptText, /\[定时任务触发\]/)
-    assert.doesNotMatch(promptText, /onebot_send_message/)
+    assert.doesNotMatch(promptText, /send_message/)
     assert.match(promptText, /group:100/)
 
     scheduler.stop()
@@ -314,8 +315,8 @@ test('runtime does not auto-echo LLM text and lets autonomous schedules push mes
           effect: () => () => {},
         },
         async followup(message) {
-          const sendTool = globalTools.get(ONEBOT_SEND_MESSAGE_TOOL)
-          assert.ok(sendTool, 'global onebot_send_message tool must be registered')
+          const sendTool = globalTools.get(SEND_MESSAGE_TOOL)
+          assert.ok(sendTool, 'global send_message tool must be registered')
           if (turnBehavior === 'reply') {
             await sendTool.execute({ text: '主动通过工具回复' }, { agent })
           } else if (turnBehavior === 'schedule-push') {
@@ -406,10 +407,11 @@ test('runtime does not auto-echo LLM text and lets autonomous schedules push mes
     // 3. Autonomous scheduled task wakes Agent without an incoming QQ message
     turnBehavior = 'schedule-push'
     // Inject fake open connection into transport for autonomous send
-    const sendTool = globalTools.get(ONEBOT_SEND_MESSAGE_TOOL)
-    const createTool = globalTools.get(ONEBOT_SCHEDULE_CREATE_TOOL)
-    assert.ok(sendTool && createTool)
-    const sched = await createTool.execute({
+    const sendTool = globalTools.get(SEND_MESSAGE_TOOL)
+    const scheduleTool = globalTools.get(SCHEDULE_TOOL)
+    assert.ok(sendTool && scheduleTool)
+    const sched = await scheduleTool.execute({
+      action: 'set',
       name: 'e2e-timer',
       prompt: '推送测试',
       delaySeconds: 1,
